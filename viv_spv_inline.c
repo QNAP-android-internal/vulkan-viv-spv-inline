@@ -662,8 +662,19 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *info, const 
     return next(device, &patched, alloc, view);
 }
 
+/* Depth formats the GC7000UL samples but does not report as sampleable.  Without
+ * D32_SFLOAT, Godot falls back to X8_D24 for a sampled depth target (ReflectionProbe
+ * atlas), refuses the format and crashes later. */
+static int fake_sampled_depth(VkFormat f) {
+    if (f == VK_FORMAT_D24_UNORM_S8_UINT)
+        return enabled("VIV_NO_D24S8_SAMPLED");
+    if (f == VK_FORMAT_X8_D24_UNORM_PACK32)
+        return enabled("VIV_NO_X8D24_SAMPLED");
+    return 0;
+}
+
 static void fake_d24s8(VkFormat f, VkFormatProperties *p) {
-    if (f == VK_FORMAT_D24_UNORM_S8_UINT && enabled("VIV_NO_D24S8_SAMPLED"))
+    if (fake_sampled_depth(f) && (p->optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
         p->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 }
 
@@ -685,8 +696,7 @@ layer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat f, Vk
     PFN_vkGetPhysicalDeviceImageFormatProperties next =
         (PFN_vkGetPhysicalDeviceImageFormatProperties)next_gipa(g_instance, "vkGetPhysicalDeviceImageFormatProperties");
     VkResult r = next(pd, f, t, tl, u, fl, p);
-    if (r == VK_ERROR_FORMAT_NOT_SUPPORTED && f == VK_FORMAT_D24_UNORM_S8_UINT &&
-        (u & VK_IMAGE_USAGE_SAMPLED_BIT) && enabled("VIV_NO_D24S8_SAMPLED"))
+    if (r == VK_ERROR_FORMAT_NOT_SUPPORTED && fake_sampled_depth(f) && (u & VK_IMAGE_USAGE_SAMPLED_BIT))
         r = next(pd, f, t, tl, u & ~VK_IMAGE_USAGE_SAMPLED_BIT, fl, p);
     return r;
 }
