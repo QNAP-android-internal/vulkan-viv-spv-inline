@@ -47,6 +47,7 @@
 static PFN_vkGetInstanceProcAddr next_gipa;
 static PFN_vkGetDeviceProcAddr next_gdpa;
 static VkInstance g_instance;
+static VkDevice g_device;
 static uint32_t g_max_sampled_images = 16;
 
 static int debug(void) { return getenv("VIV_SPV_INLINE_DEBUG") != NULL; }
@@ -716,13 +717,84 @@ out:
     return result;
 }
 
+#define HAVE_VIEWPORT 0x01
+#define HAVE_SCISSOR 0x02
+#define HAVE_BLEND 0x04
+#define HAVE_STENCIL_REF 0x08
+#define HAVE_STENCIL_CMP 0x10
+#define HAVE_STENCIL_WR 0x20
+#define HAVE_DEPTH_BIAS 0x40
+#define HAVE_LINE_WIDTH 0x80
+#define HAVE_DEPTH_BOUNDS 0x100
+
+struct pipe_info {
+    struct pipe_info *next;
+    VkPipeline pipeline;
+    uint32_t dynamic;
+};
+
+static pthread_mutex_t pipes_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct pipe_info *pipes;
+
+static uint32_t dynamic_bit(VkDynamicState d) {
+    switch (d) {
+    case VK_DYNAMIC_STATE_VIEWPORT: return HAVE_VIEWPORT;
+    case VK_DYNAMIC_STATE_SCISSOR: return HAVE_SCISSOR;
+    case VK_DYNAMIC_STATE_BLEND_CONSTANTS: return HAVE_BLEND;
+    case VK_DYNAMIC_STATE_STENCIL_REFERENCE: return HAVE_STENCIL_REF;
+    case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK: return HAVE_STENCIL_CMP;
+    case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK: return HAVE_STENCIL_WR;
+    case VK_DYNAMIC_STATE_DEPTH_BIAS: return HAVE_DEPTH_BIAS;
+    case VK_DYNAMIC_STATE_LINE_WIDTH: return HAVE_LINE_WIDTH;
+    case VK_DYNAMIC_STATE_DEPTH_BOUNDS: return HAVE_DEPTH_BOUNDS;
+    default: return 0;
+    }
+}
+
+static void note_pipelines(uint32_t count, const VkGraphicsPipelineCreateInfo *infos, const VkPipeline *pipelines) {
+    for (uint32_t i = 0; i < count; i++) {
+        struct pipe_info *p = pipelines[i] ? calloc(1, sizeof *p) : NULL;
+        if (!p) continue;
+        const VkPipelineDynamicStateCreateInfo *d = infos[i].pDynamicState;
+        for (uint32_t k = 0; d && k < d->dynamicStateCount; k++) p->dynamic |= dynamic_bit(d->pDynamicStates[k]);
+        p->pipeline = pipelines[i];
+        pthread_mutex_lock(&pipes_lock);
+        p->next = pipes;
+        pipes = p;
+        pthread_mutex_unlock(&pipes_lock);
+    }
+}
+
+static uint32_t pipeline_dynamic(VkPipeline pipeline) {
+    pthread_mutex_lock(&pipes_lock);
+    struct pipe_info *p = pipes;
+    while (p && p->pipeline != pipeline) p = p->next;
+    uint32_t dynamic = p ? p->dynamic : ~0u;
+    pthread_mutex_unlock(&pipes_lock);
+    return dynamic;
+}
+
+static void forget_pipelines(VkPipeline pipeline) {
+    pthread_mutex_lock(&pipes_lock);
+    for (struct pipe_info **p = &pipes; *p;) {
+        struct pipe_info *dead = *p;
+        if (pipeline && dead->pipeline != pipeline) { p = &dead->next; continue; }
+        *p = dead->next;
+        free(dead);
+    }
+    pthread_mutex_unlock(&pipes_lock);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                               const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
                               VkPipeline *pipelines) {
     PFN_vkCreateGraphicsPipelines next = (PFN_vkCreateGraphicsPipelines)next_gdpa(device, "vkCreateGraphicsPipelines");
     VkResult r = next(device, cache, count, infos, alloc, pipelines);
-    if (r != VK_ERROR_INVALID_SHADER_NV || !enabled("VIV_NO_LAYOUT_TRIM")) return r;
+    if (r != VK_ERROR_INVALID_SHADER_NV || !enabled("VIV_NO_LAYOUT_TRIM")) {
+        note_pipelines(count, infos, pipelines);
+        return r;
+    }
     r = VK_SUCCESS;
     for (uint32_t i = 0; i < count; i++) {
         if (pipelines[i] != VK_NULL_HANDLE) continue;
@@ -733,6 +805,7 @@ layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t c
             fprintf(stderr, "viv_spv_inline: pipeline retry with trimmed layout -> %d\n", one);
         if (one != VK_SUCCESS) r = one;
     }
+    note_pipelines(count, infos, pipelines);
     return r;
 }
 
@@ -869,6 +942,549 @@ layer_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice pd, const VkPhy
     fix_handle_types(&p->externalMemoryProperties, info->handleType);
 }
 
+static const uint32_t clear_vs[] = {
+    0x07230203, 0x00010000, 0x00070000, 0x0000001c, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0007000f, 0x00000000, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002,
+    0x00000003, 0x00040047, 0x00000002, 0x0000000b, 0x0000002a, 0x00040047, 0x00000003, 0x0000000b,
+    0x00000000, 0x00020013, 0x00000004, 0x00030021, 0x00000005, 0x00000004, 0x00040015, 0x00000006,
+    0x00000020, 0x00000001, 0x00030016, 0x00000007, 0x00000020, 0x00040017, 0x00000008, 0x00000007,
+    0x00000004, 0x00040020, 0x00000009, 0x00000001, 0x00000006, 0x00040020, 0x0000000a, 0x00000003,
+    0x00000008, 0x0004003b, 0x00000009, 0x00000002, 0x00000001, 0x0004003b, 0x0000000a, 0x00000003,
+    0x00000003, 0x0004002b, 0x00000006, 0x0000000b, 0x00000001, 0x0004002b, 0x00000006, 0x0000000c,
+    0x00000002, 0x0004002b, 0x00000007, 0x0000000d, 0x00000000, 0x0004002b, 0x00000007, 0x0000000e,
+    0x3f800000, 0x0004002b, 0x00000007, 0x0000000f, 0x40000000, 0x00050036, 0x00000004, 0x00000001,
+    0x00000000, 0x00000005, 0x000200f8, 0x00000010, 0x0004003d, 0x00000006, 0x00000011, 0x00000002,
+    0x000500c4, 0x00000006, 0x00000012, 0x00000011, 0x0000000b, 0x000500c7, 0x00000006, 0x00000013,
+    0x00000012, 0x0000000c, 0x000500c7, 0x00000006, 0x00000014, 0x00000011, 0x0000000c, 0x0004006f,
+    0x00000007, 0x00000015, 0x00000013, 0x0004006f, 0x00000007, 0x00000016, 0x00000014, 0x00050085,
+    0x00000007, 0x00000017, 0x00000015, 0x0000000f, 0x00050083, 0x00000007, 0x00000018, 0x00000017,
+    0x0000000e, 0x00050085, 0x00000007, 0x00000019, 0x00000016, 0x0000000f, 0x00050083, 0x00000007,
+    0x0000001a, 0x00000019, 0x0000000e, 0x00070050, 0x00000008, 0x0000001b, 0x00000018, 0x0000001a,
+    0x0000000d, 0x0000000e, 0x0003003e, 0x00000003, 0x0000001b, 0x000100fd, 0x00010038,
+};
+
+static const uint32_t clear_fs[] = {
+    0x07230203, 0x00010000, 0x00070000, 0x0000000b, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0006000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002,
+    0x00030010, 0x00000001, 0x00000007, 0x00040047, 0x00000002, 0x0000001e, 0x00000000, 0x00020013,
+    0x00000003, 0x00030021, 0x00000004, 0x00000003, 0x00030016, 0x00000005, 0x00000020, 0x00040017,
+    0x00000006, 0x00000005, 0x00000004, 0x00040020, 0x00000007, 0x00000003, 0x00000006, 0x0004003b,
+    0x00000007, 0x00000002, 0x00000003, 0x0004002b, 0x00000005, 0x00000008, 0x3f800000, 0x0007002c,
+    0x00000006, 0x00000009, 0x00000008, 0x00000008, 0x00000008, 0x00000008, 0x00050036, 0x00000003,
+    0x00000001, 0x00000000, 0x00000004, 0x000200f8, 0x0000000a, 0x0003003e, 0x00000002, 0x00000009,
+    0x000100fd, 0x00010038,
+};
+
+#define NEXT(fn) ({ static PFN_##fn f_; if (!f_) f_ = (PFN_##fn)next_gdpa(g_device, #fn); f_; })
+#define NEXT_KHR(fn) ({ \
+    static PFN_##fn f_; \
+    if (!f_) f_ = (PFN_##fn)next_gdpa(g_device, #fn); \
+    if (!f_) f_ = (PFN_##fn)next_gdpa(g_device, #fn "KHR"); \
+    f_; \
+})
+
+struct subpass_info {
+    VkSampleCountFlagBits samples;
+    uint8_t drawable, has_ds;
+};
+
+struct pass_info {
+    struct pass_info *next;
+    VkRenderPass pass;
+    uint32_t n;
+    VkPipeline *pipelines;
+    struct subpass_info *sub;
+};
+
+struct fb_info {
+    struct fb_info *next;
+    VkFramebuffer fb;
+    uint32_t w, h;
+};
+
+struct cmd_state {
+    struct cmd_state *next;
+    VkCommandBuffer cmd;
+    VkCommandPool pool;
+    struct pass_info *pass;
+    uint32_t subpass, w, h, have, queries;
+    int secondary;
+    VkPipeline pipeline;
+    VkViewport viewport;
+    VkRect2D scissor;
+    float blend[4], bias[3], line_width, bounds[2];
+    uint32_t stencil_ref[2], stencil_cmp[2], stencil_wr[2];
+};
+
+static pthread_mutex_t clear_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct pass_info *passes;
+static struct fb_info *fbs;
+#define CMD_BUCKETS 256
+static struct cmd_state *cmds[CMD_BUCKETS];
+static VkShaderModule clear_vs_module, clear_fs_module;
+static VkPipelineLayout clear_layout;
+
+static int clear_format_ok(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static struct cmd_state **cmd_bucket(VkCommandBuffer cmd) {
+    return &cmds[((uintptr_t)cmd >> 4) % CMD_BUCKETS];
+}
+
+static struct cmd_state *cmd_state(VkCommandBuffer cmd) {
+    pthread_mutex_lock(&clear_lock);
+    struct cmd_state **b = cmd_bucket(cmd), *s = *b;
+    while (s && s->cmd != cmd) s = s->next;
+    if (!s && (s = calloc(1, sizeof *s))) {
+        s->cmd = cmd;
+        s->next = *b;
+        *b = s;
+    }
+    pthread_mutex_unlock(&clear_lock);
+    return s;
+}
+
+static void forget_cmds(VkCommandBuffer cmd, VkCommandPool pool, struct pass_info *pass) {
+    for (uint32_t i = 0; i < CMD_BUCKETS; i++) {
+        for (struct cmd_state **s = &cmds[i]; *s;) {
+            struct cmd_state *dead = *s;
+            if (pass && dead->pass == pass) dead->pass = NULL;
+            if (pass || (cmd && dead->cmd != cmd) || (pool && dead->pool != pool)) { s = &dead->next; continue; }
+            *s = dead->next;
+            free(dead);
+        }
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *list) {
+    VkResult r = NEXT(vkAllocateCommandBuffers)(device, info, list);
+    for (uint32_t i = 0; r == VK_SUCCESS && i < info->commandBufferCount; i++) {
+        struct cmd_state *s = cmd_state(list[i]);
+        if (s) {
+            s->pool = info->commandPool;
+            s->secondary = info->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        }
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCommandBuffer *list) {
+    pthread_mutex_lock(&clear_lock);
+    for (uint32_t i = 0; i < n; i++)
+        if (list[i]) forget_cmds(list[i], VK_NULL_HANDLE, NULL);
+    pthread_mutex_unlock(&clear_lock);
+    NEXT(vkFreeCommandBuffers)(device, pool, n, list);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks *alloc) {
+    pthread_mutex_lock(&clear_lock);
+    if (pool) forget_cmds(NULL, pool, NULL);
+    pthread_mutex_unlock(&clear_lock);
+    NEXT(vkDestroyCommandPool)(device, pool, alloc);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *alloc) {
+    if (pipeline) forget_pipelines(pipeline);
+    NEXT(vkDestroyPipeline)(device, pipeline, alloc);
+}
+
+static void add_pass(VkRenderPass pass, uint32_t n, struct subpass_info *sub) {
+    struct pass_info *p = calloc(1, sizeof *p);
+    VkPipeline *pipelines = calloc(n ? n : 1, sizeof *pipelines);
+    if (!p || !pipelines || !sub) { free(p); free(pipelines); free(sub); return; }
+    p->pass = pass; p->n = n; p->sub = sub; p->pipelines = pipelines;
+    pthread_mutex_lock(&clear_lock);
+    p->next = passes;
+    passes = p;
+    pthread_mutex_unlock(&clear_lock);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *info, const VkAllocationCallbacks *alloc, VkRenderPass *pass) {
+    VkResult r = NEXT(vkCreateRenderPass)(device, info, alloc, pass);
+    if (r != VK_SUCCESS) return r;
+    struct subpass_info *sub = calloc(info->subpassCount ? info->subpassCount : 1, sizeof *sub);
+    for (uint32_t i = 0; sub && i < info->subpassCount; i++) {
+        const VkSubpassDescription *d = &info->pSubpasses[i];
+        uint32_t a = d->colorAttachmentCount == 1 ? d->pColorAttachments[0].attachment : VK_ATTACHMENT_UNUSED;
+        sub[i].has_ds = d->pDepthStencilAttachment && d->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED;
+        if (a >= info->attachmentCount) continue;
+        sub[i].samples = info->pAttachments[a].samples;
+        sub[i].drawable = clear_format_ok(info->pAttachments[a].format);
+    }
+    add_pass(*pass, info->subpassCount, sub);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2 *info, const VkAllocationCallbacks *alloc, VkRenderPass *pass) {
+    VkResult r = NEXT_KHR(vkCreateRenderPass2)(device, info, alloc, pass);
+    if (r != VK_SUCCESS) return r;
+    struct subpass_info *sub = calloc(info->subpassCount ? info->subpassCount : 1, sizeof *sub);
+    for (uint32_t i = 0; sub && i < info->subpassCount; i++) {
+        const VkSubpassDescription2 *d = &info->pSubpasses[i];
+        uint32_t a = d->colorAttachmentCount == 1 ? d->pColorAttachments[0].attachment : VK_ATTACHMENT_UNUSED;
+        sub[i].has_ds = d->pDepthStencilAttachment && d->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED;
+        if (a >= info->attachmentCount || d->viewMask) continue;
+        sub[i].samples = info->pAttachments[a].samples;
+        sub[i].drawable = clear_format_ok(info->pAttachments[a].format);
+    }
+    add_pass(*pass, info->subpassCount, sub);
+    return r;
+}
+
+static void free_pass(VkDevice device, struct pass_info *p) {
+    for (uint32_t i = 0; i < p->n; i++)
+        if (p->pipelines[i]) NEXT(vkDestroyPipeline)(device, p->pipelines[i], NULL);
+    free(p->pipelines);
+    free(p->sub);
+    free(p);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCallbacks *alloc) {
+    pthread_mutex_lock(&clear_lock);
+    struct pass_info *found = NULL;
+    for (struct pass_info **p = &passes; *p; p = &(*p)->next)
+        if ((*p)->pass == pass) { found = *p; *p = found->next; break; }
+    if (found) forget_cmds(NULL, VK_NULL_HANDLE, found);
+    pthread_mutex_unlock(&clear_lock);
+    if (found) free_pass(device, found);
+    NEXT(vkDestroyRenderPass)(device, pass, alloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *info, const VkAllocationCallbacks *alloc, VkFramebuffer *fb) {
+    VkResult r = NEXT(vkCreateFramebuffer)(device, info, alloc, fb);
+    struct fb_info *f = r == VK_SUCCESS ? calloc(1, sizeof *f) : NULL;
+    if (f) {
+        f->fb = *fb; f->w = info->width; f->h = info->height;
+        pthread_mutex_lock(&clear_lock);
+        f->next = fbs;
+        fbs = f;
+        pthread_mutex_unlock(&clear_lock);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyFramebuffer(VkDevice device, VkFramebuffer fb, const VkAllocationCallbacks *alloc) {
+    pthread_mutex_lock(&clear_lock);
+    for (struct fb_info **f = &fbs; *f; f = &(*f)->next)
+        if ((*f)->fb == fb) { struct fb_info *dead = *f; *f = dead->next; free(dead); break; }
+    pthread_mutex_unlock(&clear_lock);
+    NEXT(vkDestroyFramebuffer)(device, fb, alloc);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroyDevice destroy = (PFN_vkDestroyDevice)next_gdpa(device, "vkDestroyDevice");
+    pthread_mutex_lock(&clear_lock);
+    struct pass_info *p = passes;
+    passes = NULL;
+    forget_cmds(NULL, VK_NULL_HANDLE, NULL);
+    while (fbs) { struct fb_info *n = fbs->next; free(fbs); fbs = n; }
+    pthread_mutex_unlock(&clear_lock);
+    forget_pipelines(VK_NULL_HANDLE);
+    while (p) { struct pass_info *n = p->next; free_pass(device, p); p = n; }
+    if (clear_vs_module) NEXT(vkDestroyShaderModule)(device, clear_vs_module, NULL);
+    if (clear_fs_module) NEXT(vkDestroyShaderModule)(device, clear_fs_module, NULL);
+    if (clear_layout) NEXT(vkDestroyPipelineLayout)(device, clear_layout, NULL);
+    clear_vs_module = clear_fs_module = VK_NULL_HANDLE;
+    clear_layout = VK_NULL_HANDLE;
+    destroy(device, alloc);
+}
+
+static VkPipeline clear_pipeline(struct pass_info *p, uint32_t subpass) {
+    pthread_mutex_lock(&clear_lock);
+    VkPipeline pipeline = p->pipelines[subpass];
+    if (pipeline) goto out;
+    if (!clear_layout) {
+        VkShaderModuleCreateInfo vs = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof clear_vs, clear_vs };
+        VkShaderModuleCreateInfo fs = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof clear_fs, clear_fs };
+        VkPipelineLayoutCreateInfo pl = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        VkShaderModule vsm = VK_NULL_HANDLE, fsm = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        int have_vs = NEXT(vkCreateShaderModule)(g_device, &vs, NULL, &vsm) == VK_SUCCESS;
+        int have_fs = have_vs && NEXT(vkCreateShaderModule)(g_device, &fs, NULL, &fsm) == VK_SUCCESS;
+        if (!have_fs || NEXT(vkCreatePipelineLayout)(g_device, &pl, NULL, &layout) != VK_SUCCESS) {
+            if (have_fs) NEXT(vkDestroyShaderModule)(g_device, fsm, NULL);
+            if (have_vs) NEXT(vkDestroyShaderModule)(g_device, vsm, NULL);
+            goto out;
+        }
+        clear_vs_module = vsm;
+        clear_fs_module = fsm;
+        clear_layout = layout;
+    }
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, clear_vs_module, "main", NULL },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, clear_fs_module, "main", NULL },
+    };
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+                                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = p->sub[subpass].samples;
+    VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    VkPipelineColorBlendAttachmentState att = { VK_TRUE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                                                VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf };
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = 1;
+    cb.pAttachments = &att;
+    VkDynamicState dyn[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+    VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 3, dyn };
+    VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vi;
+    info.pInputAssemblyState = &ia;
+    info.pViewportState = &vp;
+    info.pRasterizationState = &rs;
+    info.pMultisampleState = &ms;
+    info.pDepthStencilState = p->sub[subpass].has_ds ? &ds : NULL;
+    info.pColorBlendState = &cb;
+    info.pDynamicState = &dy;
+    info.layout = clear_layout;
+    info.renderPass = p->pass;
+    info.subpass = subpass;
+    if (NEXT(vkCreateGraphicsPipelines)(g_device, VK_NULL_HANDLE, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+        pipeline = VK_NULL_HANDLE;
+    p->pipelines[subpass] = pipeline;
+out:
+    pthread_mutex_unlock(&clear_lock);
+    return pipeline;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) {
+        const VkCommandBufferInheritanceInfo *in = s->secondary ? info->pInheritanceInfo : NULL;
+        s->pass = NULL;
+        s->have = 0;
+        s->pipeline = VK_NULL_HANDLE;
+        s->queries = in && (in->occlusionQueryEnable || in->pipelineStatistics);
+    }
+    return NEXT(vkBeginCommandBuffer)(cmd, info);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdBeginQuery(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) s->queries++;
+    NEXT(vkCmdBeginQuery)(cmd, pool, query, flags);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdEndQuery(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s && s->queries) s->queries--;
+    NEXT(vkCmdEndQuery)(cmd, pool, query);
+}
+
+static void begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (!s) return;
+    pthread_mutex_lock(&clear_lock);
+    struct pass_info *p = passes;
+    while (p && p->pass != info->renderPass) p = p->next;
+    struct fb_info *f = fbs;
+    while (f && f->fb != info->framebuffer) f = f->next;
+    s->pass = f ? p : NULL;
+    s->subpass = 0;
+    if (f) { s->w = f->w; s->h = f->h; }
+    pthread_mutex_unlock(&clear_lock);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, VkSubpassContents contents) {
+    begin_pass(cmd, info);
+    NEXT(vkCmdBeginRenderPass)(cmd, info, contents);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdBeginRenderPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, const VkSubpassBeginInfo *begin) {
+    begin_pass(cmd, info);
+    NEXT_KHR(vkCmdBeginRenderPass2)(cmd, info, begin);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdNextSubpass(VkCommandBuffer cmd, VkSubpassContents contents) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) s->subpass++;
+    NEXT(vkCmdNextSubpass)(cmd, contents);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdNextSubpass2(VkCommandBuffer cmd, const VkSubpassBeginInfo *begin, const VkSubpassEndInfo *end) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) s->subpass++;
+    NEXT_KHR(vkCmdNextSubpass2)(cmd, begin, end);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdEndRenderPass(VkCommandBuffer cmd) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) s->pass = NULL;
+    NEXT(vkCmdEndRenderPass)(cmd);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo *end) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) s->pass = NULL;
+    NEXT_KHR(vkCmdEndRenderPass2)(cmd, end);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdExecuteCommands(VkCommandBuffer cmd, uint32_t n, const VkCommandBuffer *list) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { s->have = 0; s->pipeline = VK_NULL_HANDLE; }
+    NEXT(vkCmdExecuteCommands)(cmd, n, list);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s && point == VK_PIPELINE_BIND_POINT_GRAPHICS) s->pipeline = pipeline;
+    NEXT(vkCmdBindPipeline)(cmd, point, pipeline);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t n, const VkViewport *v) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s && first == 0 && n) { s->viewport = v[0]; s->have |= HAVE_VIEWPORT; }
+    NEXT(vkCmdSetViewport)(cmd, first, n, v);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t n, const VkRect2D *r) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s && first == 0 && n) { s->scissor = r[0]; s->have |= HAVE_SCISSOR; }
+    NEXT(vkCmdSetScissor)(cmd, first, n, r);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetBlendConstants(VkCommandBuffer cmd, const float c[4]) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { memcpy(s->blend, c, sizeof s->blend); s->have |= HAVE_BLEND; }
+    NEXT(vkCmdSetBlendConstants)(cmd, c);
+}
+
+static void set_faces(uint32_t v[2], VkStencilFaceFlags faces, uint32_t value) {
+    if (faces & VK_STENCIL_FACE_FRONT_BIT) v[0] = value;
+    if (faces & VK_STENCIL_FACE_BACK_BIT) v[1] = value;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetStencilReference(VkCommandBuffer cmd, VkStencilFaceFlags faces, uint32_t v) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { set_faces(s->stencil_ref, faces, v); s->have |= HAVE_STENCIL_REF; }
+    NEXT(vkCmdSetStencilReference)(cmd, faces, v);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetStencilCompareMask(VkCommandBuffer cmd, VkStencilFaceFlags faces, uint32_t v) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { set_faces(s->stencil_cmp, faces, v); s->have |= HAVE_STENCIL_CMP; }
+    NEXT(vkCmdSetStencilCompareMask)(cmd, faces, v);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetStencilWriteMask(VkCommandBuffer cmd, VkStencilFaceFlags faces, uint32_t v) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { set_faces(s->stencil_wr, faces, v); s->have |= HAVE_STENCIL_WR; }
+    NEXT(vkCmdSetStencilWriteMask)(cmd, faces, v);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetDepthBias(VkCommandBuffer cmd, float constant, float clamp, float slope) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { s->bias[0] = constant; s->bias[1] = clamp; s->bias[2] = slope; s->have |= HAVE_DEPTH_BIAS; }
+    NEXT(vkCmdSetDepthBias)(cmd, constant, clamp, slope);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetLineWidth(VkCommandBuffer cmd, float w) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { s->line_width = w; s->have |= HAVE_LINE_WIDTH; }
+    NEXT(vkCmdSetLineWidth)(cmd, w);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdSetDepthBounds(VkCommandBuffer cmd, float lo, float hi) {
+    struct cmd_state *s = cmd_state(cmd);
+    if (s) { s->bounds[0] = lo; s->bounds[1] = hi; s->have |= HAVE_DEPTH_BOUNDS; }
+    NEXT(vkCmdSetDepthBounds)(cmd, lo, hi);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdClearAttachments(VkCommandBuffer cmd, uint32_t na, const VkClearAttachment *att, uint32_t nr, const VkClearRect *rects) {
+    struct cmd_state *s = enabled("VIV_NO_CLEAR_AS_DRAW") ? cmd_state(cmd) : NULL;
+    int partial = 0;
+    if (!s || s->queries || !s->pass || s->subpass >= s->pass->n || !s->pass->sub[s->subpass].drawable) goto driver;
+    for (uint32_t i = 0; i < na; i++)
+        if (att[i].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || att[i].colorAttachment != 0) goto driver;
+    for (uint32_t i = 0; i < nr; i++) {
+        const VkRect2D *r = &rects[i].rect;
+        if (rects[i].baseArrayLayer != 0 || rects[i].layerCount != 1) goto driver;
+        if (r->offset.x != 0 || r->offset.y != 0 || r->extent.width != s->w || r->extent.height != s->h) partial = 1;
+    }
+    VkPipeline pipeline = partial ? clear_pipeline(s->pass, s->subpass) : VK_NULL_HANDLE;
+    if (!pipeline) goto driver;
+
+    VkViewport viewport = { 0, 0, (float)s->w, (float)s->h, 0, 1 };
+    NEXT(vkCmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    NEXT(vkCmdSetViewport)(cmd, 0, 1, &viewport);
+    for (uint32_t i = 0; i < na; i++) {
+        NEXT(vkCmdSetBlendConstants)(cmd, att[i].clearValue.color.float32);
+        for (uint32_t k = 0; k < nr; k++) {
+            NEXT(vkCmdSetScissor)(cmd, 0, 1, &rects[k].rect);
+            NEXT(vkCmdDraw)(cmd, 3, 1, 0, 0);
+        }
+    }
+    uint32_t have = s->have & (HAVE_VIEWPORT | HAVE_SCISSOR | HAVE_BLEND);
+    if (s->pipeline) {
+        NEXT(vkCmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline);
+        have = s->have & pipeline_dynamic(s->pipeline);
+    }
+    if (have & HAVE_VIEWPORT) NEXT(vkCmdSetViewport)(cmd, 0, 1, &s->viewport);
+    if (have & HAVE_SCISSOR) NEXT(vkCmdSetScissor)(cmd, 0, 1, &s->scissor);
+    if (have & HAVE_BLEND) NEXT(vkCmdSetBlendConstants)(cmd, s->blend);
+    for (int face = 0; face < 2; face++) {
+        VkStencilFaceFlags f = face ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+        if (have & HAVE_STENCIL_REF) NEXT(vkCmdSetStencilReference)(cmd, f, s->stencil_ref[face]);
+        if (have & HAVE_STENCIL_CMP) NEXT(vkCmdSetStencilCompareMask)(cmd, f, s->stencil_cmp[face]);
+        if (have & HAVE_STENCIL_WR) NEXT(vkCmdSetStencilWriteMask)(cmd, f, s->stencil_wr[face]);
+    }
+    if (have & HAVE_DEPTH_BIAS) NEXT(vkCmdSetDepthBias)(cmd, s->bias[0], s->bias[1], s->bias[2]);
+    if (have & HAVE_LINE_WIDTH) NEXT(vkCmdSetLineWidth)(cmd, s->line_width);
+    if (have & HAVE_DEPTH_BOUNDS) NEXT(vkCmdSetDepthBounds)(cmd, s->bounds[0], s->bounds[1]);
+    return;
+driver:
+    NEXT(vkCmdClearAttachments)(cmd, na, att, nr, rects);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *alloc,
                      VkInstance *instance) {
@@ -900,10 +1516,52 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *info,
     ((PFN_vkGetPhysicalDeviceProperties)gipa(g_instance, "vkGetPhysicalDeviceProperties"))(phys, &props);
     g_max_sampled_images = props.limits.maxPerStageDescriptorSampledImages;
     PFN_vkCreateDevice create = (PFN_vkCreateDevice)gipa(NULL, "vkCreateDevice");
-    return create(phys, info, alloc, device);
+    VkResult r = create(phys, info, alloc, device);
+    if (r == VK_SUCCESS) g_device = *device;
+    return r;
 }
 
+static const struct { const char *name; PFN_vkVoidFunction fn; } clear_hooks[] = {
+    { "vkCreateRenderPass", (PFN_vkVoidFunction)layer_CreateRenderPass },
+    { "vkCreateRenderPass2", (PFN_vkVoidFunction)layer_CreateRenderPass2 },
+    { "vkCreateRenderPass2KHR", (PFN_vkVoidFunction)layer_CreateRenderPass2 },
+    { "vkDestroyRenderPass", (PFN_vkVoidFunction)layer_DestroyRenderPass },
+    { "vkCreateFramebuffer", (PFN_vkVoidFunction)layer_CreateFramebuffer },
+    { "vkDestroyFramebuffer", (PFN_vkVoidFunction)layer_DestroyFramebuffer },
+    { "vkDestroyDevice", (PFN_vkVoidFunction)layer_DestroyDevice },
+    { "vkBeginCommandBuffer", (PFN_vkVoidFunction)layer_BeginCommandBuffer },
+    { "vkCmdBeginRenderPass", (PFN_vkVoidFunction)layer_CmdBeginRenderPass },
+    { "vkCmdBeginRenderPass2", (PFN_vkVoidFunction)layer_CmdBeginRenderPass2 },
+    { "vkCmdBeginRenderPass2KHR", (PFN_vkVoidFunction)layer_CmdBeginRenderPass2 },
+    { "vkCmdNextSubpass", (PFN_vkVoidFunction)layer_CmdNextSubpass },
+    { "vkCmdNextSubpass2", (PFN_vkVoidFunction)layer_CmdNextSubpass2 },
+    { "vkCmdNextSubpass2KHR", (PFN_vkVoidFunction)layer_CmdNextSubpass2 },
+    { "vkCmdEndRenderPass", (PFN_vkVoidFunction)layer_CmdEndRenderPass },
+    { "vkCmdEndRenderPass2", (PFN_vkVoidFunction)layer_CmdEndRenderPass2 },
+    { "vkCmdEndRenderPass2KHR", (PFN_vkVoidFunction)layer_CmdEndRenderPass2 },
+    { "vkCmdExecuteCommands", (PFN_vkVoidFunction)layer_CmdExecuteCommands },
+    { "vkCmdBindPipeline", (PFN_vkVoidFunction)layer_CmdBindPipeline },
+    { "vkCmdSetViewport", (PFN_vkVoidFunction)layer_CmdSetViewport },
+    { "vkCmdSetScissor", (PFN_vkVoidFunction)layer_CmdSetScissor },
+    { "vkCmdSetBlendConstants", (PFN_vkVoidFunction)layer_CmdSetBlendConstants },
+    { "vkCmdSetStencilReference", (PFN_vkVoidFunction)layer_CmdSetStencilReference },
+    { "vkCmdSetStencilCompareMask", (PFN_vkVoidFunction)layer_CmdSetStencilCompareMask },
+    { "vkCmdSetStencilWriteMask", (PFN_vkVoidFunction)layer_CmdSetStencilWriteMask },
+    { "vkCmdSetDepthBias", (PFN_vkVoidFunction)layer_CmdSetDepthBias },
+    { "vkCmdSetLineWidth", (PFN_vkVoidFunction)layer_CmdSetLineWidth },
+    { "vkCmdSetDepthBounds", (PFN_vkVoidFunction)layer_CmdSetDepthBounds },
+    { "vkCmdClearAttachments", (PFN_vkVoidFunction)layer_CmdClearAttachments },
+    { "vkCmdBeginQuery", (PFN_vkVoidFunction)layer_CmdBeginQuery },
+    { "vkCmdEndQuery", (PFN_vkVoidFunction)layer_CmdEndQuery },
+    { "vkAllocateCommandBuffers", (PFN_vkVoidFunction)layer_AllocateCommandBuffers },
+    { "vkFreeCommandBuffers", (PFN_vkVoidFunction)layer_FreeCommandBuffers },
+    { "vkDestroyCommandPool", (PFN_vkVoidFunction)layer_DestroyCommandPool },
+    { "vkDestroyPipeline", (PFN_vkVoidFunction)layer_DestroyPipeline },
+};
+
 static PFN_vkVoidFunction device_hook(const char *name) {
+    for (size_t i = 0; i < sizeof clear_hooks / sizeof *clear_hooks; i++)
+        if (!strcmp(name, clear_hooks[i].name)) return clear_hooks[i].fn;
     if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)layer_CreateShaderModule;
     if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)layer_DestroyShaderModule;
     if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)layer_CreateDescriptorSetLayout;
@@ -935,17 +1593,15 @@ vkGetInstanceProcAddr(VkInstance instance, const char *name) {
         return (PFN_vkVoidFunction)layer_GetPhysicalDeviceImageFormatProperties2;
     if (!strcmp(name, "vkGetPhysicalDeviceExternalBufferProperties") || !strcmp(name, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"))
         return (PFN_vkVoidFunction)layer_GetPhysicalDeviceExternalBufferProperties;
-    PFN_vkVoidFunction hook = device_hook(name);
-    if (hook) return hook;
-    return next_gipa ? next_gipa(instance, name) : NULL;
+    PFN_vkVoidFunction hook = device_hook(name), next = next_gipa ? next_gipa(instance, name) : NULL;
+    return hook && next ? hook : next;
 }
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vkGetDeviceProcAddr(VkDevice device, const char *name) {
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
-    PFN_vkVoidFunction hook = device_hook(name);
-    if (hook) return hook;
-    return next_gdpa(device, name);
+    PFN_vkVoidFunction hook = device_hook(name), next = next_gdpa(device, name);
+    return hook && next ? hook : next;
 }
 
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL
