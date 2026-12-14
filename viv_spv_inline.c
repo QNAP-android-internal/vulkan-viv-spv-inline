@@ -1518,6 +1518,10 @@ layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline
     struct cmd_state *s = cmd_state(cmd);
     if (s && point == VK_PIPELINE_BIND_POINT_GRAPHICS) s->pipeline = pipeline;
     NEXT(vkCmdBindPipeline)(cmd, point, pipeline);
+    if (!s || point != VK_PIPELINE_BIND_POINT_GRAPHICS || !(s->have & HAVE_STENCIL_REF) ||
+        !(pipeline_dynamic(pipeline) & HAVE_STENCIL_REF) || !enabled("VIV_NO_STENCIL_REF_RESEND")) return;
+    NEXT(vkCmdSetStencilReference)(cmd, VK_STENCIL_FACE_FRONT_BIT, s->stencil_ref[0]);
+    NEXT(vkCmdSetStencilReference)(cmd, VK_STENCIL_FACE_BACK_BIT, s->stencil_ref[1]);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
