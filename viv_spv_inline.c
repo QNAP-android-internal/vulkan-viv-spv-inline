@@ -469,6 +469,9 @@ struct module_info {
     VkShaderModule module;
     struct binding_ref *bindings;
     uint32_t n;
+    uint32_t *early_code;
+    size_t early_words;
+    VkShaderModule early;
 };
 
 struct set_info {
@@ -508,6 +511,62 @@ static size_t n_pipeline_layouts, cap_pipeline_layouts;
 static void push_set(struct set_info s) { PUSH(sets, n_sets, cap_sets, s); }
 static void push_pipeline_layout(struct pipeline_layout_info p) { PUSH(pipeline_layouts, n_pipeline_layouts, cap_pipeline_layouts, p); }
 
+#define OP_EXECUTION_MODE 16
+#define OP_MEMBER_DECORATE 72
+#define OP_IMAGE_WRITE 99
+#define OP_ATOMIC_LOAD 227
+#define OP_ATOMIC_XOR 242
+#define OP_KILL 252
+#define OP_TERMINATE_INVOCATION 4416
+#define OP_DEMOTE_TO_HELPER_INVOCATION 5380
+#define MODEL_FRAGMENT 4
+#define MODE_EARLY_FRAGMENT_TESTS 9
+#define MODE_DEPTH_REPLACING 12
+#define MODE_STENCIL_REF_REPLACING 5027
+#define DECORATION_BUFFER_BLOCK 3
+#define DECORATION_BUILTIN 11
+#define BUILTIN_SAMPLE_MASK 20
+#define BUILTIN_FRAG_DEPTH 22
+#define BUILTIN_FRAG_STENCIL_REF 5014
+#define SC_STORAGE_BUFFER 12
+
+static uint32_t *early_tests(const uint32_t *code, size_t words, size_t *out_words) {
+    size_t last_entry = 0, n_frag = 0;
+    for (size_t i = 5; i < words;) {
+        const uint32_t *w = code + i;
+        uint16_t op = w[0] & 0xffff, len = w[0] >> 16;
+        if (len == 0 || i + len > words) return NULL;
+        uint32_t builtin = op == OP_DECORATE && len >= 4 && w[2] == DECORATION_BUILTIN ? w[3]
+                         : op == OP_MEMBER_DECORATE && len >= 5 && w[3] == DECORATION_BUILTIN ? w[4] : 0xffffffff;
+        if (op == OP_ENTRY_POINT && len >= 3) {
+            last_entry = i + len;
+            n_frag += w[1] == MODEL_FRAGMENT;
+        }
+        if (op == OP_EXECUTION_MODE && len >= 3 &&
+            (w[2] == MODE_EARLY_FRAGMENT_TESTS || w[2] == MODE_DEPTH_REPLACING || w[2] == MODE_STENCIL_REF_REPLACING)) return NULL;
+        if (op == OP_KILL || op == OP_TERMINATE_INVOCATION || op == OP_DEMOTE_TO_HELPER_INVOCATION ||
+            op == OP_IMAGE_WRITE || (op >= OP_ATOMIC_LOAD && op <= OP_ATOMIC_XOR)) return NULL;
+        if (builtin == BUILTIN_FRAG_DEPTH || builtin == BUILTIN_SAMPLE_MASK || builtin == BUILTIN_FRAG_STENCIL_REF) return NULL;
+        if (op == OP_VARIABLE && len >= 4 && w[3] == SC_STORAGE_BUFFER) return NULL;
+        if (op == OP_DECORATE && len >= 3 && w[2] == DECORATION_BUFFER_BLOCK) return NULL;
+        i += len;
+    }
+    if (!n_frag) return NULL;
+    uint32_t *out = malloc((words + 3 * n_frag) * sizeof *out);
+    if (!out) return NULL;
+    size_t o = last_entry;
+    memcpy(out, code, last_entry * sizeof *out);
+    for (size_t i = 5; i < last_entry; i += code[i] >> 16) {
+        if ((code[i] & 0xffff) != OP_ENTRY_POINT || code[i + 1] != MODEL_FRAGMENT) continue;
+        out[o++] = 3u << 16 | OP_EXECUTION_MODE;
+        out[o++] = code[i + 2];
+        out[o++] = MODE_EARLY_FRAGMENT_TESTS;
+    }
+    memcpy(out + o, code + last_entry, (words - last_entry) * sizeof *out);
+    *out_words = words + 3 * n_frag;
+    return out;
+}
+
 static void record_module(VkShaderModule module, const uint32_t *code, size_t words) {
     if (words < 5) return;
     uint32_t bound = code[3];
@@ -535,6 +594,7 @@ static void record_module(VkShaderModule module, const uint32_t *code, size_t wo
             m.bindings[m.n++] = (struct binding_ref){ set[id], binding[id] };
     free(set);
     free(binding);
+    if (enabled("VIV_SPV_NO_EARLY_TESTS")) m.early_code = early_tests(code, words, &m.early_words);
     pthread_mutex_lock(&layouts_lock);
     PUSH(modules, n_modules, cap_modules, m);
     pthread_mutex_unlock(&layouts_lock);
@@ -578,15 +638,52 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
 
 static VKAPI_ATTR void VKAPI_CALL
 layer_DestroyShaderModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroyShaderModule next = (PFN_vkDestroyShaderModule)next_gdpa(device, "vkDestroyShaderModule");
+    VkShaderModule early = VK_NULL_HANDLE;
     pthread_mutex_lock(&layouts_lock);
     for (size_t i = 0; i < n_modules; i++)
         if (modules[i].module == module) {
+            early = modules[i].early;
             free(modules[i].bindings);
+            free(modules[i].early_code);
             modules[i] = modules[--n_modules];
             break;
         }
     pthread_mutex_unlock(&layouts_lock);
-    ((PFN_vkDestroyShaderModule)next_gdpa(device, "vkDestroyShaderModule"))(device, module, alloc);
+    if (early) next(device, early, NULL);
+    next(device, module, alloc);
+}
+
+static struct module_info *find_module(VkShaderModule module) {
+    for (size_t i = 0; module && i < n_modules; i++)
+        if (modules[i].module == module) return &modules[i];
+    return NULL;
+}
+
+static VkShaderModule early_module(VkDevice device, VkShaderModule module) {
+    VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkShaderModule early = VK_NULL_HANDLE, made = VK_NULL_HANDLE;
+    pthread_mutex_lock(&layouts_lock);
+    struct module_info *m = find_module(module);
+    if (m) {
+        early = m->early;
+        ci.pCode = m->early_code;
+        ci.codeSize = m->early_words * 4;
+    }
+    pthread_mutex_unlock(&layouts_lock);
+    if (early || !ci.pCode) return early;
+    if (((PFN_vkCreateShaderModule)next_gdpa(device, "vkCreateShaderModule"))(device, &ci, NULL, &made) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    pthread_mutex_lock(&layouts_lock);
+    m = find_module(module);
+    if (m && !m->early) {
+        m->early = made;
+        made = VK_NULL_HANDLE;
+    }
+    early = m ? m->early : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&layouts_lock);
+    if (made) ((PFN_vkDestroyShaderModule)next_gdpa(device, "vkDestroyShaderModule"))(device, made, NULL);
+    return early;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -785,20 +882,58 @@ static void forget_pipelines(VkPipeline pipeline) {
     pthread_mutex_unlock(&pipes_lock);
 }
 
+static int pass_has_ds(VkRenderPass pass, uint32_t subpass);
+
+static VkGraphicsPipelineCreateInfo *early_infos(VkDevice device, uint32_t count, const VkGraphicsPipelineCreateInfo *infos) {
+    VkGraphicsPipelineCreateInfo *out = NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        const VkGraphicsPipelineCreateInfo *in = &infos[i];
+        const VkPipelineMultisampleStateCreateInfo *ms = in->pMultisampleState;
+        if (!in->pRasterizationState || in->pRasterizationState->rasterizerDiscardEnable || !ms ||
+            ms->rasterizationSamples == VK_SAMPLE_COUNT_1_BIT || ms->alphaToCoverageEnable ||
+            !pass_has_ds(in->renderPass, in->subpass)) continue;
+        for (uint32_t s = 0; s < in->stageCount; s++) {
+            VkShaderModule early = in->pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? early_module(device, in->pStages[s].module) : VK_NULL_HANDLE;
+            if (!early) continue;
+            if (!out) {
+                if (!(out = malloc(count * sizeof *out))) return NULL;
+                memcpy(out, infos, count * sizeof *out);
+            }
+            VkPipelineShaderStageCreateInfo *stages = malloc(in->stageCount * sizeof *stages);
+            if (!stages) break;
+            memcpy(stages, in->pStages, in->stageCount * sizeof *stages);
+            stages[s].module = early;
+            out[i].pStages = stages;
+            if (debug()) fprintf(stderr, "viv_spv_inline: early fragment tests for a multisampled depth/stencil pipeline\n");
+            break;
+        }
+    }
+    return out;
+}
+
+static void free_early_infos(uint32_t count, const VkGraphicsPipelineCreateInfo *infos, VkGraphicsPipelineCreateInfo *early) {
+    for (uint32_t i = 0; early && i < count; i++)
+        if (early[i].pStages != infos[i].pStages) free((void *)early[i].pStages);
+    free(early);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                               const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
                               VkPipeline *pipelines) {
     PFN_vkCreateGraphicsPipelines next = (PFN_vkCreateGraphicsPipelines)next_gdpa(device, "vkCreateGraphicsPipelines");
-    VkResult r = next(device, cache, count, infos, alloc, pipelines);
+    VkGraphicsPipelineCreateInfo *early = early_infos(device, count, infos);
+    const VkGraphicsPipelineCreateInfo *use = early ? early : infos;
+    VkResult r = next(device, cache, count, use, alloc, pipelines);
     if (r != VK_ERROR_INVALID_SHADER_NV || !enabled("VIV_NO_LAYOUT_TRIM")) {
         note_pipelines(count, infos, pipelines);
+        free_early_infos(count, infos, early);
         return r;
     }
     r = VK_SUCCESS;
     for (uint32_t i = 0; i < count; i++) {
         if (pipelines[i] != VK_NULL_HANDLE) continue;
-        VkGraphicsPipelineCreateInfo patched = infos[i];
+        VkGraphicsPipelineCreateInfo patched = use[i];
         patched.layout = trimmed_layout(device, &infos[i]);
         VkResult one = patched.layout ? next(device, cache, 1, &patched, alloc, &pipelines[i]) : VK_ERROR_INVALID_SHADER_NV;
         if (debug())
@@ -806,6 +941,7 @@ layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t c
         if (one != VK_SUCCESS) r = one;
     }
     note_pipelines(count, infos, pipelines);
+    free_early_infos(count, infos, early);
     return r;
 }
 
@@ -1114,6 +1250,18 @@ static void add_pass(VkRenderPass pass, uint32_t n, struct subpass_info *sub) {
     p->next = passes;
     passes = p;
     pthread_mutex_unlock(&clear_lock);
+}
+
+static int pass_has_ds(VkRenderPass pass, uint32_t subpass) {
+    int has_ds = 0;
+    pthread_mutex_lock(&clear_lock);
+    for (struct pass_info *p = passes; p; p = p->next)
+        if (p->pass == pass) {
+            has_ds = subpass < p->n && p->sub[subpass].has_ds;
+            break;
+        }
+    pthread_mutex_unlock(&clear_lock);
+    return has_ds;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
