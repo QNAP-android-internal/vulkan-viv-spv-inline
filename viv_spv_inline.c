@@ -836,6 +836,39 @@ layer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat f, Vk
     return r;
 }
 
+static PFN_vkVoidFunction next_instance_fn(const char *core, const char *khr) {
+    PFN_vkVoidFunction f = next_gipa(g_instance, core);
+    return f ? f : next_gipa(g_instance, khr);
+}
+
+static void fix_handle_types(VkExternalMemoryProperties *m, VkExternalMemoryHandleTypeFlags asked) {
+    if (m->externalMemoryFeatures && enabled("VIV_NO_HANDLE_FIX")) m->compatibleHandleTypes |= asked;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2 *info,
+                                              VkImageFormatProperties2 *p) {
+    VkResult r = ((PFN_vkGetPhysicalDeviceImageFormatProperties2)
+                  next_instance_fn("vkGetPhysicalDeviceImageFormatProperties2",
+                                   "vkGetPhysicalDeviceImageFormatProperties2KHR"))(pd, info, p);
+    if (r != VK_SUCCESS) return r;
+    const VkPhysicalDeviceExternalImageFormatInfo *in = info->pNext;
+    while (in && in->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) in = in->pNext;
+    VkExternalImageFormatProperties *out = p->pNext;
+    while (out && out->sType != VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) out = out->pNext;
+    if (in && out) fix_handle_types(&out->externalMemoryProperties, in->handleType);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice pd, const VkPhysicalDeviceExternalBufferInfo *info,
+                                                VkExternalBufferProperties *p) {
+    ((PFN_vkGetPhysicalDeviceExternalBufferProperties)
+     next_instance_fn("vkGetPhysicalDeviceExternalBufferProperties",
+                      "vkGetPhysicalDeviceExternalBufferPropertiesKHR"))(pd, info, p);
+    fix_handle_types(&p->externalMemoryProperties, info->handleType);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *alloc,
                      VkInstance *instance) {
@@ -898,6 +931,10 @@ vkGetInstanceProcAddr(VkInstance instance, const char *name) {
         return (PFN_vkVoidFunction)layer_GetPhysicalDeviceFormatProperties2;
     if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties"))
         return (PFN_vkVoidFunction)layer_GetPhysicalDeviceImageFormatProperties;
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2") || !strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR"))
+        return (PFN_vkVoidFunction)layer_GetPhysicalDeviceImageFormatProperties2;
+    if (!strcmp(name, "vkGetPhysicalDeviceExternalBufferProperties") || !strcmp(name, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"))
+        return (PFN_vkVoidFunction)layer_GetPhysicalDeviceExternalBufferProperties;
     PFN_vkVoidFunction hook = device_hook(name);
     if (hook) return hook;
     return next_gipa ? next_gipa(instance, name) : NULL;
