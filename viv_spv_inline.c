@@ -873,6 +873,11 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *info, const 
     return next(device, &patched, alloc, view);
 }
 
+static PFN_vkVoidFunction next_instance_fn(const char *core, const char *khr) {
+    PFN_vkVoidFunction f = next_gipa(g_instance, core);
+    return f ? f : next_gipa(g_instance, khr);
+}
+
 static int fake_sampled_depth(VkFormat f) {
     if (f == VK_FORMAT_D24_UNORM_S8_UINT)
         return enabled("VIV_NO_D24S8_SAMPLED");
@@ -894,7 +899,9 @@ layer_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat f, VkForma
 
 static VKAPI_ATTR void VKAPI_CALL
 layer_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat f, VkFormatProperties2 *p) {
-    ((PFN_vkGetPhysicalDeviceFormatProperties2)next_gipa(g_instance, "vkGetPhysicalDeviceFormatProperties2"))(pd, f, p);
+    ((PFN_vkGetPhysicalDeviceFormatProperties2)
+     next_instance_fn("vkGetPhysicalDeviceFormatProperties2",
+                      "vkGetPhysicalDeviceFormatProperties2KHR"))(pd, f, p);
     fake_d24s8(f, &p->formatProperties);
 }
 
@@ -907,11 +914,6 @@ layer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat f, Vk
     if (r == VK_ERROR_FORMAT_NOT_SUPPORTED && fake_sampled_depth(f) && (u & VK_IMAGE_USAGE_SAMPLED_BIT))
         r = next(pd, f, t, tl, u & ~VK_IMAGE_USAGE_SAMPLED_BIT, fl, p);
     return r;
-}
-
-static PFN_vkVoidFunction next_instance_fn(const char *core, const char *khr) {
-    PFN_vkVoidFunction f = next_gipa(g_instance, core);
-    return f ? f : next_gipa(g_instance, khr);
 }
 
 static void fix_handle_types(VkExternalMemoryProperties *m, VkExternalMemoryHandleTypeFlags asked) {
