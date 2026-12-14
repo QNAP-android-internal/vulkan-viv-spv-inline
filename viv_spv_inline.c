@@ -1650,6 +1650,7 @@ layer_CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbac
     next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)next_gipa(NULL, "vkCreateInstance");
+    if (enabled("VIV_NO_CONSTREG_UBO")) setenv("VIV_USE_CONSTREG_FOR_UBO", "1", 0);
     VkResult r = create(info, alloc, instance);
     if (r == VK_SUCCESS) g_instance = *instance;
     return r;
