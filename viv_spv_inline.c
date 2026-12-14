@@ -107,7 +107,6 @@ out:
     return total;
 }
 
-
 static int has_type_and_id(uint32_t op) {
     if (op >= 109 && op <= 148) return 1;
     switch (op) {
@@ -316,6 +315,150 @@ static spv_binary rewrite(const uint32_t *code, size_t words, const struct plan 
     return out;
 }
 
+#define OP_NAME 5
+#define OP_TYPE_INT 21
+#define OP_LOAD 61
+
+struct extract {
+    size_t at;
+    uint32_t load, member_load;
+};
+
+static uint32_t find_or_add(const uint32_t *code, size_t end, uint32_t *decl, size_t *nd, uint32_t *next,
+                            uint32_t op, uint32_t a, uint32_t b, int id_at) {
+    uint32_t len = 4;
+    for (int pass = 0; pass < 2; pass++) {
+        const uint32_t *c = pass ? decl : code;
+        for (size_t i = pass ? 0 : 5, e = pass ? *nd : end; i < e; i += c[i] >> 16) {
+            const uint32_t *w = &c[i];
+            if ((w[0] >> 16) == 0) break;
+            if (w[0] == ((len << 16) | op) && w[id_at == 1 ? 2 : 1] == a && w[3] == b) return w[id_at];
+        }
+    }
+    uint32_t id = (*next)++, *w = &decl[*nd];
+    w[0] = (len << 16) | op;
+    w[id_at] = id;
+    w[id_at == 1 ? 2 : 1] = a;
+    w[3] = b;
+    *nd += len;
+    return id;
+}
+
+static uint32_t *unload(const uint32_t *code, size_t *words_io, int *count) {
+    size_t words = *words_io, first_fn = 0, ne = 0, nd = 0, o = 0;
+    *count = 0;
+    if (words < 5) return NULL;
+    uint32_t bound = code[3], next = bound, *out = NULL;
+    uint32_t *rtype = calloc(bound, sizeof *rtype), *uses = calloc(bound, sizeof *uses), *nex = calloc(bound, sizeof *nex);
+    size_t *tdef = calloc(bound, sizeof *tdef), *ldef = calloc(bound, sizeof *ldef);
+    struct extract *ex = calloc(words / 5 + 1, sizeof *ex);
+    uint32_t *decl = NULL;
+    if (!rtype || !uses || !nex || !tdef || !ldef || !ex) goto out;
+    for (size_t i = 5; i < words;) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        if (len == 0 || i + len > words) goto out;
+        const uint32_t *w = &code[i];
+        if (op == OP_FUNCTION && !first_fn) first_fn = i;
+        if ((op == OP_TYPE_STRUCT || op == OP_TYPE_POINTER) && len > 1 && w[1] < bound) tdef[w[1]] = i;
+        else if (has_type_and_id(op) && len > 2 && w[2] < bound) rtype[w[2]] = w[1];
+        if (first_fn) {
+            for (uint32_t k = 1; k < len; k++) if (w[k] < bound) uses[w[k]]++;
+            if (op == OP_LOAD && len == 4 && w[1] < bound && w[2] < bound && tdef[w[1]] && (code[tdef[w[1]]] & 0xffff) == OP_TYPE_STRUCT)
+                ldef[w[2]] = i;
+            else if (op == OP_COMPOSITE_EXTRACT && len > 4 && w[3] < bound && ldef[w[3]]) {
+                nex[w[3]]++;
+                ex[ne].at = i;
+                ex[ne++].load = w[3];
+            }
+        }
+        i += len;
+    }
+    for (uint32_t id = 0; id < bound; id++)
+        if (ldef[id] && (!nex[id] || uses[id] != nex[id] + 1)) ldef[id] = 0;
+    size_t kept = 0;
+    for (size_t k = 0; k < ne; k++) {
+        if (!ldef[ex[k].load]) continue;
+        const uint32_t *l = &code[ldef[ex[k].load]], *e = &code[ex[k].at];
+        uint32_t L = ex[k].load, pt = l[3] < bound ? rtype[l[3]] : 0;
+        const uint32_t *st = &code[tdef[l[1]]];
+        if (uses[L] != nex[L] + 1 || !pt || pt >= bound || !tdef[pt] || (code[tdef[pt]] & 0xffff) != OP_TYPE_POINTER ||
+            e[4] + 2 >= (st[0] >> 16)) {
+            ldef[L] = 0;
+            continue;
+        }
+        ex[kept++] = ex[k];
+    }
+    for (size_t k = 0; k < kept; k++) if (!ldef[ex[k].load]) ex[k--] = ex[--kept];
+    ne = kept;
+    if (!ne || !first_fn) goto out;
+    decl = malloc((12 * ne + 4) * 4);
+    out = malloc((words + 21 * ne + 4) * 4);
+    if (!decl || !out) { free(out); out = NULL; goto out; }
+
+    uint32_t uint_t = 0;
+    for (size_t i = 5; i < first_fn; i += code[i] >> 16)
+        if (code[i] == ((4u << 16) | OP_TYPE_INT) && code[i + 2] == 32 && code[i + 3] == 0) uint_t = code[i + 1];
+    if (!uint_t) {
+        uint_t = next++;
+        decl[nd++] = (4u << 16) | OP_TYPE_INT; decl[nd++] = uint_t; decl[nd++] = 32; decl[nd++] = 0;
+    }
+    uint32_t *body = malloc((words - first_fn + 9 * ne) * 4);
+    if (!body) { free(out); out = NULL; goto out; }
+    size_t b = 0;
+    for (size_t i = first_fn; i < words;) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        const uint32_t *w = &code[i];
+        if (op == OP_LOAD && len == 4 && w[2] < bound && ldef[w[2]] == i) {
+            uint32_t sc = code[tdef[rtype[w[3]]] + 2];
+            const uint32_t *st = &code[tdef[w[1]]];
+            for (size_t k = 0; k < ne; k++) {
+                if (ex[k].load != w[2]) continue;
+                const uint32_t *e = &code[ex[k].at];
+                uint32_t mt = st[2 + e[4]], rest = (e[0] >> 16) > 5;
+                uint32_t ptr_t = find_or_add(code, first_fn, decl, &nd, &next, OP_TYPE_POINTER, sc, mt, 1);
+                uint32_t idx = find_or_add(code, first_fn, decl, &nd, &next, OP_CONSTANT, uint_t, e[4], 2);
+                uint32_t chain = next++, val = rest ? next++ : e[2];
+                uint32_t ins[9] = { (5u << 16) | OP_ACCESS_CHAIN, ptr_t, chain, w[3], idx,
+                                    (4u << 16) | OP_LOAD, mt, val, chain };
+                memcpy(&body[b], ins, sizeof ins);
+                b += 9;
+                ex[k].member_load = rest ? val : 0;
+            }
+        } else if (op == OP_COMPOSITE_EXTRACT && len > 4 && w[3] < bound && ldef[w[3]]) {
+            for (size_t k = 0; k < ne; k++) {
+                if (ex[k].at != i || !ex[k].member_load) continue;
+                body[b++] = ((len - 1) << 16) | OP_COMPOSITE_EXTRACT;
+                body[b++] = w[1]; body[b++] = w[2]; body[b++] = ex[k].member_load;
+                memcpy(&body[b], &w[5], (len - 5) * 4);
+                b += len - 5;
+            }
+        } else {
+            memcpy(&body[b], w, len * 4);
+            b += len;
+        }
+        i += len;
+    }
+    memcpy(out, code, 5 * 4);
+    out[3] = next;
+    o = 5;
+    for (size_t i = 5; i < first_fn;) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        if (!((op == OP_NAME || op == OP_DECORATE) && code[i + 1] < bound && ldef[code[i + 1]])) {
+            memcpy(&out[o], &code[i], len * 4);
+            o += len;
+        }
+        i += len;
+    }
+    memcpy(&out[o], decl, nd * 4); o += nd;
+    memcpy(&out[o], body, b * 4); o += b;
+    free(body);
+    *words_io = o;
+    *count = (int)ne;
+out:
+    free(rtype); free(uses); free(nex); free(tdef); free(ldef); free(ex); free(decl);
+    return out;
+}
+
 struct binding_ref {
     uint32_t set;
     uint32_t binding;
@@ -408,32 +551,27 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     struct plan p;
     int ok = analyze(cur, words, &p);
     p.mix_needed = nmix > 0;
-    if (!ok || !(p.inline_needed || p.simplify_needed || p.strip_needed || p.mix_needed || p.chain_needed)) {
-        free(p.code);
-        free(pre);
-        VkResult r = next(device, info, alloc, module);
-        if (r == VK_SUCCESS) record_module(*module, info->pCode, orig_words);
-        return r;
-    }
-
-    spv_binary rewritten = rewrite(cur, words, &p);
+    int need = ok && (p.inline_needed || p.simplify_needed || p.strip_needed || p.mix_needed || p.chain_needed);
+    spv_binary rewritten = need ? rewrite(cur, words, &p) : NULL;
     free(p.code);
     free(pre);
-    if (!rewritten) {
+    if (need && !rewritten)
         fprintf(stderr, "viv_spv_inline: rewrite failed, passing module through (%zu words)\n", orig_words);
-        VkResult r = next(device, info, alloc, module);
-        if (r == VK_SUCCESS) record_module(*module, info->pCode, orig_words);
-        return r;
-    }
-    if (debug())
-        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d)\n",
-                orig_words, rewritten->wordCount, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed);
+    const uint32_t *fin = rewritten ? rewritten->code : info->pCode;
+    size_t fin_words = rewritten ? rewritten->wordCount : orig_words;
+    int nunload = 0;
+    uint32_t *un = enabled("VIV_SPV_NO_UNLOAD") ? unload(fin, &fin_words, &nunload) : NULL;
+    if (un) fin = un;
+    if (debug() && fin != info->pCode)
+        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d)\n",
+                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload);
     VkShaderModuleCreateInfo patched = *info;
-    patched.codeSize = rewritten->wordCount * 4;
-    patched.pCode = rewritten->code;
+    patched.codeSize = fin_words * 4;
+    patched.pCode = fin;
     VkResult r = next(device, &patched, alloc, module);
-    if (r == VK_SUCCESS) record_module(*module, rewritten->code, rewritten->wordCount);
-    spvBinaryDestroy(rewritten);
+    if (r == VK_SUCCESS) record_module(*module, fin, fin_words);
+    if (rewritten) spvBinaryDestroy(rewritten);
+    free(un);
     return r;
 }
 
@@ -662,9 +800,6 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *info, const 
     return next(device, &patched, alloc, view);
 }
 
-/* Depth formats the GC7000UL samples but does not report as sampleable.  Without
- * D32_SFLOAT, Godot falls back to X8_D24 for a sampled depth target (ReflectionProbe
- * atlas), refuses the format and crashes later. */
 static int fake_sampled_depth(VkFormat f) {
     if (f == VK_FORMAT_D24_UNORM_S8_UINT)
         return enabled("VIV_NO_D24S8_SAMPLED");
