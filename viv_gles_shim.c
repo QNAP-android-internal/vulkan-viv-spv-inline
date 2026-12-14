@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * LD_PRELOAD shim for two imx-gpu-viv 6.4.11 GLES/EGL heap defects.
+ * LD_PRELOAD shim for imx-gpu-viv 6.4.11 GLES/EGL defects: two heap errors
+ * and stale advanced blend output.
  *
  * gcc -O2 -fPIC -shared -o libviv_gles_shim.so viv_gles_shim.c -ldl
  */
@@ -67,4 +68,92 @@ void gbm_device_destroy(void *device) {
         dead[dead_next++ % MAX_DEAD] = device;
     }
     pthread_mutex_unlock(&dead_lock);
+}
+
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_BINDING_2D 0x8069
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8CD0
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_TEXTURE 0x1702
+#define GL_MULTIPLY_KHR 0x9294
+#define GL_HSL_LUMINOSITY_KHR 0x92B0
+#define MAX_TEX 65536
+
+static unsigned char tex2d[MAX_TEX / 8];
+
+static void mark_2d(unsigned texture, int on) {
+    if (texture >= MAX_TEX) return;
+    if (on) __atomic_or_fetch(&tex2d[texture / 8], 1 << (texture % 8), __ATOMIC_RELAXED);
+    else __atomic_and_fetch(&tex2d[texture / 8], ~(1 << (texture % 8)), __ATOMIC_RELAXED);
+}
+
+static void *gl_fn(const char *name) {
+    void *fn = dlsym(RTLD_NEXT, name);
+    void (*(*lookup)(const char *))(void) = fn ? NULL : dlsym(RTLD_NEXT, "eglGetProcAddress");
+    return lookup ? (void *)lookup(name) : fn;
+}
+
+static void touch_blend_target(void) {
+    static void (*get_int)(unsigned, int *);
+    static void (*get_att)(unsigned, unsigned, unsigned, int *);
+    static void (*bind)(unsigned, unsigned);
+    static void (*get_par)(unsigned, unsigned, int *);
+    static void (*set_par)(unsigned, unsigned, int);
+    int fbo = 0, type = 0, name = 0, bound = 0, filter = 0;
+    if (!set_par) {
+        get_int = gl_fn("glGetIntegerv");
+        get_att = gl_fn("glGetFramebufferAttachmentParameteriv");
+        bind = gl_fn("glBindTexture");
+        get_par = gl_fn("glGetTexParameteriv");
+        set_par = gl_fn("glTexParameteri");
+    }
+    if (!get_int || !get_att || !bind || !get_par || !set_par) return;
+    get_int(GL_FRAMEBUFFER_BINDING, &fbo);
+    if (!fbo) return;
+    get_att(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+    if (type != GL_TEXTURE) return;
+    get_att(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+    if (name <= 0 || name >= MAX_TEX || !(tex2d[name / 8] & (1 << (name % 8)))) return;
+    get_int(GL_TEXTURE_BINDING_2D, &bound);
+    bind(GL_TEXTURE_2D, name);
+    get_par(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
+    set_par(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    bind(GL_TEXTURE_2D, bound);
+}
+
+void glFramebufferTexture2D(unsigned target, unsigned attachment, unsigned textarget, unsigned texture, int level) {
+    static void (*real)(unsigned, unsigned, unsigned, unsigned, int);
+    if (!real) real = gl_fn("glFramebufferTexture2D");
+    if (textarget == GL_TEXTURE_2D) mark_2d(texture, 1);
+    if (real) real(target, attachment, textarget, texture, level);
+}
+
+void glDeleteTextures(int n, const unsigned *textures) {
+    static void (*real)(int, const unsigned *);
+    if (!real) real = gl_fn("glDeleteTextures");
+    for (int i = 0; textures && i < n; i++) mark_2d(textures[i], 0);
+    if (real) real(n, textures);
+}
+
+void glBlendEquation(unsigned mode) {
+    static void (*real)(unsigned);
+    if (!real) real = gl_fn("glBlendEquation");
+    if (!real) return;
+    real(mode);
+    if (mode >= GL_MULTIPLY_KHR && mode <= GL_HSL_LUMINOSITY_KHR && enabled("VIV_NO_BLEND_TOUCH")) touch_blend_target();
+}
+
+void (*eglGetProcAddress(const char *name))(void) {
+    static void (*(*real)(const char *))(void);
+    if (!real) real = dlsym(RTLD_NEXT, "eglGetProcAddress");
+    void (*fn)(void) = real ? real(name) : NULL;
+    if (!fn || !name) return fn;
+    if (!strcmp(name, "glFramebufferTexture2D")) return (void (*)(void))glFramebufferTexture2D;
+    if (!strcmp(name, "glDeleteTextures")) return (void (*)(void))glDeleteTextures;
+    if (!strcmp(name, "glBlendEquation")) return (void (*)(void))glBlendEquation;
+    return fn;
 }
