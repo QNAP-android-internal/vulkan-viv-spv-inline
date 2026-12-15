@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * LD_PRELOAD shim for imx-gpu-viv 6.4.11 GLES/EGL defects: two heap errors
- * and stale advanced blend output.
+ * LD_PRELOAD shim for imx-gpu-viv 6.4.11 GLES/EGL defects: two heap errors,
+ * stale advanced blend output and module-scope variables lost across a call.
  *
  * gcc -O2 -fPIC -shared -o libviv_gles_shim.so viv_gles_shim.c -ldl
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -157,6 +159,217 @@ void glBlendEquation(unsigned mode) {
     if (mode >= GL_MULTIPLY_KHR && mode <= GL_HSL_LUMINOSITY_KHR && enabled("VIV_NO_BLEND_TOUCH")) touch_blend_target();
 }
 
+#define GL_COMPILE_STATUS 0x8B81
+#define MAX_GLOBALS 32
+#define MAX_FUNCS 128
+#define MAX_PENDING 32
+
+struct span { size_t at, len; };
+
+static int ident_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+static size_t skip_space(const char *s, size_t i, size_t end) {
+    while (i < end && isspace((unsigned char)s[i])) i++;
+    return i;
+}
+
+static int word_is(const char *s, struct span w, const char *list) {
+    for (const char *p = list; *p; p += strlen(p) + 1)
+        if (strlen(p) == w.len && !memcmp(s + w.at, p, w.len)) return 1;
+    return 0;
+}
+
+static struct span next_word(const char *s, size_t i, size_t end) {
+    struct span w = { skip_space(s, i, end), 0 };
+    while (w.at + w.len < end && ident_char(s[w.at + w.len])) w.len++;
+    return w;
+}
+
+static int has_word(const char *s, size_t from, size_t to, struct span w) {
+    for (size_t i = from; i + w.len <= to; i++)
+        if (!memcmp(s + i, s + w.at, w.len) && (i == from || !ident_char(s[i - 1])) &&
+            (i + w.len == to || !ident_char(s[i + w.len]))) return 1;
+    return 0;
+}
+
+static void add_globals(const char *s, size_t from, size_t to, struct span *names, int *n) {
+    static const char skip[] = "uniform\0in\0out\0inout\0const\0attribute\0varying\0layout\0precision\0struct\0"
+                               "flat\0smooth\0centroid\0invariant\0precise\0buffer\0shared\0patch\0sample\0";
+    static const char prec[] = "highp\0mediump\0lowp\0";
+    struct span w = next_word(s, from, to);
+    if (!w.len || isdigit((unsigned char)s[w.at]) || word_is(s, w, skip)) return;
+    if (word_is(s, w, prec)) w = next_word(s, w.at + w.len, to);
+    if (!w.len) return;
+    size_t i = w.at + w.len;
+    for (int depth = 0;;) {
+        struct span name = next_word(s, i, to);
+        size_t after = skip_space(s, name.at + name.len, to);
+        if (!name.len || isdigit((unsigned char)s[name.at]) || (after < to && !strchr("=,[", s[after]))) return;
+        if (*n < MAX_GLOBALS) names[(*n)++] = name;
+        for (i = after; i < to && (depth || s[i] != ','); i++) {
+            if (strchr("([{", s[i])) depth++;
+            else if (strchr(")]}", s[i])) depth--;
+        }
+        if (i >= to) return;
+        i++;
+    }
+}
+
+static char *keep_globals(const char *src) {
+    const char *version = strstr(src, "#version");
+    if (!version || atoi(version + 8) < 300) return NULL;
+    size_t len = strlen(src), stmt = 0, extra = 0;
+    struct span names[MAX_GLOBALS], funcs[MAX_FUNCS], params[MAX_FUNCS];
+    int n_names = 0, n_funcs = 0, known[MAX_FUNCS], depth = 0, paren = 0, cond = 0, line_start = 1;
+    for (size_t i = 0; i < len; i++) {
+        char c = src[i];
+        if (line_start && c == '#') {
+            struct span d = next_word(src, i + 1, len);
+            if (d.len >= 2 && !memcmp(src + d.at, "if", 2)) cond++;
+            else if (d.len == 5 && !memcmp(src + d.at, "endif", 5)) cond--;
+            while (i < len && (src[i] != '\n' || src[i - 1] == '\\')) i++;
+            if (!depth && !paren) stmt = i + 1;
+            continue;
+        }
+        if (c == '/' && src[i + 1] == '/') {
+            while (i < len && src[i] != '\n') i++;
+            line_start = 1;
+            continue;
+        }
+        if (c == '/' && src[i + 1] == '*') {
+            const char *e = strstr(src + i + 2, "*/");
+            if (!e) return NULL;
+            i = (size_t)(e - src) + 1;
+            continue;
+        }
+        if (c == '\n') { line_start = 1; continue; }
+        if (!isspace((unsigned char)c)) line_start = 0;
+        if (c == '(') paren++;
+        else if (c == ')') paren--;
+        else if (c == '{') {
+            size_t b = i;
+            while (b > stmt && isspace((unsigned char)src[b - 1])) b--;
+            if (!depth && !paren && b > stmt && src[b - 1] == ')' && n_funcs < MAX_FUNCS) {
+                size_t open = b - 1;
+                for (int d = 0; open > stmt; open--) {
+                    if (src[open] == ')') d++;
+                    else if (src[open] == '(' && !--d) break;
+                }
+                funcs[n_funcs] = (struct span){ i + 1, 0 };
+                params[n_funcs] = (struct span){ open, b - open };
+                known[n_funcs++] = n_names;
+            }
+            depth++;
+        } else if (c == '}') {
+            if (!--depth && !paren) stmt = i + 1;
+        } else if (c == ';' && !depth && !paren) {
+            if (!cond) add_globals(src, stmt, i, names, &n_names);
+            stmt = i + 1;
+        }
+        if (depth < 0 || paren < 0) return NULL;
+    }
+    if (!n_names || !n_funcs || depth || paren) return NULL;
+    for (int k = 0; k < n_names; k++) extra += 2 * names[k].len + 5;
+    char *out = malloc(len + n_funcs * extra + 1), *o = out;
+    if (!out) return NULL;
+    size_t done = 0;
+    int touched = 0;
+    for (int f = 0; f < n_funcs; f++) {
+        memcpy(o, src + done, funcs[f].at - done);
+        o += funcs[f].at - done;
+        done = funcs[f].at;
+        for (int k = 0; k < known[f]; k++) {
+            if (has_word(src, params[f].at, params[f].at + params[f].len, names[k])) continue;
+            o += sprintf(o, " %.*s = %.*s;", (int)names[k].len, src + names[k].at, (int)names[k].len, src + names[k].at);
+            touched = 1;
+        }
+    }
+    strcpy(o, src + done);
+    if (touched) return out;
+    free(out);
+    return NULL;
+}
+
+static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *context; unsigned shader; char *original; } pending[MAX_PENDING];
+static unsigned pending_next;
+
+static char *swap_pending(unsigned shader, char *original) {
+    static void *(*current)(void);
+    char *old = NULL;
+    if (!current) current = driver_fn("libEGL.so.1", "eglGetCurrentContext");
+    void *context = current ? current() : NULL;
+    pthread_mutex_lock(&pending_lock);
+    for (int i = 0; i < MAX_PENDING; i++)
+        if (pending[i].original && pending[i].shader == shader && pending[i].context == context) {
+            old = pending[i].original;
+            pending[i].original = NULL;
+        }
+    if (original) {
+        unsigned slot = 0;
+        while (slot < MAX_PENDING && pending[slot].original) slot++;
+        if (slot == MAX_PENDING) slot = pending_next++ % MAX_PENDING;
+        free(pending[slot].original);
+        pending[slot].context = context;
+        pending[slot].shader = shader;
+        pending[slot].original = original;
+    }
+    pthread_mutex_unlock(&pending_lock);
+    return old;
+}
+
+void glShaderSource(unsigned shader, int count, const char *const *string, const int *length) {
+    static void (*real)(unsigned, int, const char *const *, const int *);
+    if (!real) real = gl_fn("glShaderSource");
+    if (!real) return;
+    char *joined = NULL, *fixed = NULL;
+    size_t total = 0;
+    for (int i = 0; string && i < count; i++)
+        total += !string[i] ? 0 : length && length[i] >= 0 ? (size_t)length[i] : strlen(string[i]);
+    if (total && enabled("VIV_NO_GLOBAL_KEEP") && (joined = malloc(total + 1))) {
+        char *o = joined;
+        for (int i = 0; i < count; i++) {
+            size_t n = !string[i] ? 0 : length && length[i] >= 0 ? (size_t)length[i] : strlen(string[i]);
+            if (n) memcpy(o, string[i], n);
+            o += n;
+        }
+        *o = 0;
+        fixed = strlen(joined) == total ? keep_globals(joined) : NULL;
+    }
+    if (!fixed) {
+        free(joined);
+        free(swap_pending(shader, NULL));
+        real(shader, count, string, length);
+        return;
+    }
+    const char *one = fixed;
+    free(swap_pending(shader, joined));
+    real(shader, 1, &one, NULL);
+    free(fixed);
+}
+
+void glCompileShader(unsigned shader) {
+    static void (*real)(unsigned);
+    static void (*source)(unsigned, int, const char *const *, const int *);
+    static void (*get)(unsigned, unsigned, int *);
+    if (!real) {
+        real = gl_fn("glCompileShader");
+        source = gl_fn("glShaderSource");
+        get = gl_fn("glGetShaderiv");
+    }
+    if (!real) return;
+    real(shader);
+    char *original = swap_pending(shader, NULL);
+    int ok = 1;
+    if (original && source && get) get(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        const char *one = original;
+        source(shader, 1, &one, NULL);
+        real(shader);
+    }
+    free(original);
+}
+
 void (*eglGetProcAddress(const char *name))(void) {
     static void (*(*real)(const char *))(void);
     if (!real) real = driver_fn("libEGL.so.1", "eglGetProcAddress");
@@ -165,5 +378,7 @@ void (*eglGetProcAddress(const char *name))(void) {
     if (!strcmp(name, "glFramebufferTexture2D")) return (void (*)(void))glFramebufferTexture2D;
     if (!strcmp(name, "glDeleteTextures")) return (void (*)(void))glDeleteTextures;
     if (!strcmp(name, "glBlendEquation")) return (void (*)(void))glBlendEquation;
+    if (!strcmp(name, "glShaderSource")) return (void (*)(void))glShaderSource;
+    if (!strcmp(name, "glCompileShader")) return (void (*)(void))glCompileShader;
     return fn;
 }
