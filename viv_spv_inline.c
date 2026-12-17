@@ -27,6 +27,8 @@
 #define OP_ACCESS_CHAIN 65
 #define OP_IN_BOUNDS_ACCESS_CHAIN 66
 #define OP_COMPOSITE_CONSTRUCT 80
+#define OP_IMAGE_QUERY_SIZE_LOD 103
+#define OP_IMAGE_QUERY_SIZE 104
 #define OP_COMPOSITE_EXTRACT 81
 #define OP_F_ADD 129
 #define OP_F_SUB 131
@@ -472,6 +474,7 @@ struct module_info {
     uint32_t *early_code;
     size_t early_words;
     VkShaderModule early;
+    int size_query;
 };
 
 struct set_info {
@@ -567,7 +570,48 @@ static uint32_t *early_tests(const uint32_t *code, size_t words, size_t *out_wor
     return out;
 }
 
-static void record_module(VkShaderModule module, const uint32_t *code, size_t words) {
+static char *vsc_value;
+static pthread_rwlock_t compile_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+static void size_query_setup(void) {
+    static const char name[] = "VSC_OPTION=";
+    if (vsc_value || !enabled("VIV_NO_SIZE_QUERY_FIX") || getenv("VSC_OPTION")) return;
+    char *entry = malloc(sizeof name + sizeof "-DCE:off");
+    if (!entry) return;
+    strcpy(entry, name);
+    strcpy(entry + sizeof name - 1, "-DCE:off");
+    entry[sizeof name - 1] = '\0';
+    if (putenv(entry)) free(entry);
+    else vsc_value = entry + sizeof name - 1;
+}
+
+static void compile_begin(int size_query) {
+    if (!vsc_value) return;
+    if (size_query) {
+        pthread_rwlock_wrlock(&compile_lock);
+        vsc_value[0] = '-';
+    } else {
+        pthread_rwlock_rdlock(&compile_lock);
+    }
+}
+
+static void compile_end(int size_query) {
+    if (!vsc_value) return;
+    if (size_query) vsc_value[0] = '\0';
+    pthread_rwlock_unlock(&compile_lock);
+}
+
+static int has_size_query(const uint32_t *code, size_t words) {
+    for (size_t i = 5; i < words;) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        if (!len) break;
+        if (op == OP_IMAGE_QUERY_SIZE_LOD || op == OP_IMAGE_QUERY_SIZE) return 1;
+        i += len;
+    }
+    return 0;
+}
+
+static void record_module(VkShaderModule module, const uint32_t *code, size_t words, int size_query) {
     if (words < 5) return;
     uint32_t bound = code[3];
     uint32_t *set = malloc(bound * sizeof *set), *binding = malloc(bound * sizeof *binding);
@@ -589,6 +633,7 @@ static void record_module(VkShaderModule module, const uint32_t *code, size_t wo
         i += len;
     }
     struct module_info m = { module, calloc(bound, sizeof *m.bindings), 0 };
+    m.size_query = size_query;
     for (uint32_t id = 0; id < bound && m.bindings; id++)
         if (set[id] != 0xffffffff && binding[id] != 0xffffffff)
             m.bindings[m.n++] = (struct binding_ref){ set[id], binding[id] };
@@ -629,8 +674,11 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     VkShaderModuleCreateInfo patched = *info;
     patched.codeSize = fin_words * 4;
     patched.pCode = fin;
+    int size_query = has_size_query(fin, fin_words);
+    compile_begin(size_query);
     VkResult r = next(device, &patched, alloc, module);
-    if (r == VK_SUCCESS) record_module(*module, fin, fin_words);
+    compile_end(size_query);
+    if (r == VK_SUCCESS) record_module(*module, fin, fin_words, size_query);
     if (rewritten) spvBinaryDestroy(rewritten);
     free(un);
     return r;
@@ -828,6 +876,7 @@ struct pipe_info {
     struct pipe_info *next;
     VkPipeline pipeline;
     uint32_t dynamic;
+    int size_query;
 };
 
 static pthread_mutex_t pipes_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -848,6 +897,20 @@ static uint32_t dynamic_bit(VkDynamicState d) {
     }
 }
 
+static int any_size_query;
+
+static int pipelines_size_query(uint32_t count, const VkGraphicsPipelineCreateInfo *infos) {
+    int found = 0;
+    pthread_mutex_lock(&layouts_lock);
+    for (uint32_t i = 0; i < count; i++)
+        for (uint32_t s = 0; s < infos[i].stageCount; s++) {
+            struct module_info *m = find_module(infos[i].pStages[s].module);
+            if (m && m->size_query) found = 1;
+        }
+    pthread_mutex_unlock(&layouts_lock);
+    return found;
+}
+
 static void note_pipelines(uint32_t count, const VkGraphicsPipelineCreateInfo *infos, const VkPipeline *pipelines) {
     for (uint32_t i = 0; i < count; i++) {
         struct pipe_info *p = pipelines[i] ? calloc(1, sizeof *p) : NULL;
@@ -855,6 +918,8 @@ static void note_pipelines(uint32_t count, const VkGraphicsPipelineCreateInfo *i
         const VkPipelineDynamicStateCreateInfo *d = infos[i].pDynamicState;
         for (uint32_t k = 0; d && k < d->dynamicStateCount; k++) p->dynamic |= dynamic_bit(d->pDynamicStates[k]);
         p->pipeline = pipelines[i];
+        p->size_query = pipelines_size_query(1, &infos[i]);
+        if (p->size_query) any_size_query = 1;
         pthread_mutex_lock(&pipes_lock);
         p->next = pipes;
         pipes = p;
@@ -869,6 +934,15 @@ static uint32_t pipeline_dynamic(VkPipeline pipeline) {
     uint32_t dynamic = p ? p->dynamic : ~0u;
     pthread_mutex_unlock(&pipes_lock);
     return dynamic;
+}
+
+static int pipeline_size_query(VkPipeline pipeline) {
+    pthread_mutex_lock(&pipes_lock);
+    struct pipe_info *p = pipes;
+    while (p && p->pipeline != pipeline) p = p->next;
+    int size_query = p ? p->size_query : 0;
+    pthread_mutex_unlock(&pipes_lock);
+    return size_query;
 }
 
 static void forget_pipelines(VkPipeline pipeline) {
@@ -922,10 +996,13 @@ layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t c
                               const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
                               VkPipeline *pipelines) {
     PFN_vkCreateGraphicsPipelines next = (PFN_vkCreateGraphicsPipelines)next_gdpa(device, "vkCreateGraphicsPipelines");
+    int size_query = pipelines_size_query(count, infos);
+    compile_begin(size_query);
     VkGraphicsPipelineCreateInfo *early = early_infos(device, count, infos);
     const VkGraphicsPipelineCreateInfo *use = early ? early : infos;
     VkResult r = next(device, cache, count, use, alloc, pipelines);
     if (r != VK_ERROR_INVALID_SHADER_NV || !enabled("VIV_NO_LAYOUT_TRIM")) {
+        compile_end(size_query);
         note_pipelines(count, infos, pipelines);
         free_early_infos(count, infos, early);
         return r;
@@ -940,8 +1017,38 @@ layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t c
             fprintf(stderr, "viv_spv_inline: pipeline retry with trimmed layout -> %d\n", one);
         if (one != VK_SUCCESS) r = one;
     }
+    compile_end(size_query);
     note_pipelines(count, infos, pipelines);
     free_early_infos(count, infos, early);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                             const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
+                             VkPipeline *pipelines) {
+    PFN_vkCreateComputePipelines next = (PFN_vkCreateComputePipelines)next_gdpa(device, "vkCreateComputePipelines");
+    int size_query = 0;
+    pthread_mutex_lock(&layouts_lock);
+    for (uint32_t i = 0; i < count; i++) {
+        struct module_info *m = find_module(infos[i].stage.module);
+        if (m && m->size_query) size_query = 1;
+    }
+    pthread_mutex_unlock(&layouts_lock);
+    compile_begin(size_query);
+    VkResult r = next(device, cache, count, infos, alloc, pipelines);
+    compile_end(size_query);
+    for (uint32_t i = 0; size_query && i < count; i++) {
+        struct pipe_info *p = pipelines[i] ? calloc(1, sizeof *p) : NULL;
+        if (!p) continue;
+        p->pipeline = pipelines[i];
+        p->size_query = 1;
+        any_size_query = 1;
+        pthread_mutex_lock(&pipes_lock);
+        p->next = pipes;
+        pipes = p;
+        pthread_mutex_unlock(&pipes_lock);
+    }
     return r;
 }
 
@@ -1148,6 +1255,7 @@ struct cmd_state {
     uint32_t subpass, w, h, have, queries;
     int secondary;
     VkPipeline pipeline;
+    int size_query, compute_size_query;
     VkViewport viewport;
     VkRect2D scissor;
     float blend[4], bias[3], line_width, bounds[2];
@@ -1516,12 +1624,72 @@ layer_CmdExecuteCommands(VkCommandBuffer cmd, uint32_t n, const VkCommandBuffer 
 static VKAPI_ATTR void VKAPI_CALL
 layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
     struct cmd_state *s = cmd_state(cmd);
-    if (s && point == VK_PIPELINE_BIND_POINT_GRAPHICS) s->pipeline = pipeline;
+    if (s && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        s->pipeline = pipeline;
+        s->size_query = any_size_query && pipeline_size_query(pipeline);
+    }
+    if (s && point == VK_PIPELINE_BIND_POINT_COMPUTE)
+        s->compute_size_query = any_size_query && pipeline_size_query(pipeline);
     NEXT(vkCmdBindPipeline)(cmd, point, pipeline);
     if (!s || point != VK_PIPELINE_BIND_POINT_GRAPHICS || !(s->have & HAVE_STENCIL_REF) ||
         !(pipeline_dynamic(pipeline) & HAVE_STENCIL_REF) || !enabled("VIV_NO_STENCIL_REF_RESEND")) return;
     NEXT(vkCmdSetStencilReference)(cmd, VK_STENCIL_FACE_FRONT_BIT, s->stencil_ref[0]);
     NEXT(vkCmdSetStencilReference)(cmd, VK_STENCIL_FACE_BACK_BIT, s->stencil_ref[1]);
+}
+
+static int draw_begin(VkCommandBuffer cmd, int compute) {
+    if (!vsc_value || !any_size_query) return -1;
+    struct cmd_state *s = cmd_state(cmd);
+    int size_query = s && (compute ? s->compute_size_query : s->size_query);
+    compile_begin(size_query);
+    return size_query;
+}
+
+static void draw_end(int size_query) {
+    if (size_query >= 0) compile_end(size_query);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance) {
+    int q = draw_begin(cmd, 0);
+    NEXT(vkCmdDraw)(cmd, vertices, instances, first_vertex, first_instance);
+    draw_end(q);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdDrawIndexed(VkCommandBuffer cmd, uint32_t indices, uint32_t instances, uint32_t first_index, int32_t vertex_offset,
+                     uint32_t first_instance) {
+    int q = draw_begin(cmd, 0);
+    NEXT(vkCmdDrawIndexed)(cmd, indices, instances, first_index, vertex_offset, first_instance);
+    draw_end(q);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
+    int q = draw_begin(cmd, 0);
+    NEXT(vkCmdDrawIndirect)(cmd, buffer, offset, count, stride);
+    draw_end(q);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
+    int q = draw_begin(cmd, 0);
+    NEXT(vkCmdDrawIndexedIndirect)(cmd, buffer, offset, count, stride);
+    draw_end(q);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+    int q = draw_begin(cmd, 1);
+    NEXT(vkCmdDispatch)(cmd, x, y, z);
+    draw_end(q);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
+    int q = draw_begin(cmd, 1);
+    NEXT(vkCmdDispatchIndirect)(cmd, buffer, offset);
+    draw_end(q);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -1650,7 +1818,7 @@ layer_CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbac
     next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)next_gipa(NULL, "vkCreateInstance");
-    if (enabled("VIV_NO_CONSTREG_UBO")) setenv("VIV_USE_CONSTREG_FOR_UBO", "1", 0);
+    size_query_setup();
     VkResult r = create(info, alloc, instance);
     if (r == VK_SUCCESS) g_instance = *instance;
     return r;
@@ -1696,6 +1864,12 @@ static const struct { const char *name; PFN_vkVoidFunction fn; } clear_hooks[] =
     { "vkCmdEndRenderPass2KHR", (PFN_vkVoidFunction)layer_CmdEndRenderPass2 },
     { "vkCmdExecuteCommands", (PFN_vkVoidFunction)layer_CmdExecuteCommands },
     { "vkCmdBindPipeline", (PFN_vkVoidFunction)layer_CmdBindPipeline },
+    { "vkCmdDraw", (PFN_vkVoidFunction)layer_CmdDraw },
+    { "vkCmdDrawIndexed", (PFN_vkVoidFunction)layer_CmdDrawIndexed },
+    { "vkCmdDrawIndirect", (PFN_vkVoidFunction)layer_CmdDrawIndirect },
+    { "vkCmdDrawIndexedIndirect", (PFN_vkVoidFunction)layer_CmdDrawIndexedIndirect },
+    { "vkCmdDispatch", (PFN_vkVoidFunction)layer_CmdDispatch },
+    { "vkCmdDispatchIndirect", (PFN_vkVoidFunction)layer_CmdDispatchIndirect },
     { "vkCmdSetViewport", (PFN_vkVoidFunction)layer_CmdSetViewport },
     { "vkCmdSetScissor", (PFN_vkVoidFunction)layer_CmdSetScissor },
     { "vkCmdSetBlendConstants", (PFN_vkVoidFunction)layer_CmdSetBlendConstants },
@@ -1724,6 +1898,7 @@ static PFN_vkVoidFunction device_hook(const char *name) {
     if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)layer_CreatePipelineLayout;
     if (!strcmp(name, "vkDestroyPipelineLayout")) return (PFN_vkVoidFunction)layer_DestroyPipelineLayout;
     if (!strcmp(name, "vkCreateGraphicsPipelines")) return (PFN_vkVoidFunction)layer_CreateGraphicsPipelines;
+    if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)layer_CreateComputePipelines;
     if (!strcmp(name, "vkCreateImage")) return (PFN_vkVoidFunction)layer_CreateImage;
     if (!strcmp(name, "vkDestroyImage")) return (PFN_vkVoidFunction)layer_DestroyImage;
     if (!strcmp(name, "vkCreateImageView")) return (PFN_vkVoidFunction)layer_CreateImageView;
