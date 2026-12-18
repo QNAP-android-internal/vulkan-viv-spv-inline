@@ -1209,15 +1209,126 @@ struct image_info {
     VkImage image;
     uint32_t mip_levels;
     uint32_t array_layers;
+    int padded;
 };
 
 static pthread_mutex_t images_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct image_info *images;
 static size_t n_images, cap_images;
 
+/* VIV-17: vkCmdDraw crashes when a vertex shader reads an image that has tile status, which is
+ * what an attachment usage gives it. The first vertex sampler is slot 31; binding a view of one
+ * level and one layer there sets bit 31 of a mask the driver then walks with an arithmetic shift,
+ * so the walk never ends and runs off its tables. A view of more than one level takes another
+ * path, which resolves the tile status first and never touches the mask.
+ *
+ * So give every sampled single-level attachment image a second level the application does not
+ * know about, make a two-level twin of each of its views, and write the twin into descriptors of
+ * bindings the vertex stage can see. Fragment-only bindings and attachments keep the real view.
+ * VIV_NO_VS_TS_FIX turns it off.
+ * Limits:
+ *  - an image of 1x1, or one whose create info carries a pNext chain (external memory, a DRM
+ *    modifier, a format list), gets no hidden level and so no fix;
+ *  - only writes through vkUpdateDescriptorSets are covered: not its copies, update templates
+ *    or push descriptors;
+ *  - a binding shared with the fragment stage can reach the unwritten level 1 if its sampler
+ *    mip-filters a minified read;
+ *  - an image the application made with more levels, read through a one-level view, is left. */
+static VkPhysicalDevice g_phys;
+static PFN_vkGetPhysicalDeviceImageFormatProperties g_image_format_props;
+
+/* A small open-addressing map from a handle to two handles. */
+struct hmap {
+    struct { uint64_t k, a, b; } *e;
+    size_t cap, used;
+};
+#define HMAP_TOMB UINT64_MAX
+static pthread_mutex_t hmap_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct hmap twin_views; /* view -> two-level twin */
+static struct hmap vs_sets;    /* descriptor set with a vertex-visible image binding -> layout, pool */
+
+static size_t hmap_slot(const struct hmap *m, uint64_t k) {
+    return (size_t)((k * 0x9E3779B97F4A7C15ull) >> 20) & (m->cap - 1);
+}
+
+/* 0 and HMAP_TOMB mark empty and deleted slots and are never keys. Returns 0 if it could not store. */
+static int hmap_put(struct hmap *m, uint64_t k, uint64_t a, uint64_t b) {
+    if (!k || k == HMAP_TOMB) return 0;
+    if ((m->used + 1) * 2 > m->cap) {
+        /* `used` counts tombstones too; size the new table from what is live. */
+        size_t live = 0, cap = 256;
+        for (size_t i = 0; i < m->cap; i++) live += m->e[i].k && m->e[i].k != HMAP_TOMB;
+        while (cap < (live + 1) * 4) cap *= 2;
+        struct hmap grown = { calloc(cap, sizeof *grown.e), cap, 0 };
+        if (!grown.e) return 0;
+        for (size_t i = 0; i < m->cap; i++)
+            if (m->e[i].k && m->e[i].k != HMAP_TOMB) hmap_put(&grown, m->e[i].k, m->e[i].a, m->e[i].b);
+        free(m->e);
+        *m = grown;
+    }
+    size_t i = hmap_slot(m, k), free_at = SIZE_MAX;
+    for (; m->e[i].k; i = (i + 1) & (m->cap - 1)) {
+        if (m->e[i].k == k) break;
+        if (m->e[i].k == HMAP_TOMB && free_at == SIZE_MAX) free_at = i;
+    }
+    if (m->e[i].k != k && free_at != SIZE_MAX) i = free_at;
+    if (!m->e[i].k) m->used++;
+    m->e[i].k = k;
+    m->e[i].a = a;
+    m->e[i].b = b;
+    return 1;
+}
+
+static int hmap_get(const struct hmap *m, uint64_t k, uint64_t *a, uint64_t *b) {
+    if (!m->cap || !k || k == HMAP_TOMB) return 0;
+    for (size_t i = hmap_slot(m, k); m->e[i].k; i = (i + 1) & (m->cap - 1))
+        if (m->e[i].k == k) {
+            if (a) *a = m->e[i].a;
+            if (b) *b = m->e[i].b;
+            return 1;
+        }
+    return 0;
+}
+
+static void hmap_del(struct hmap *m, uint64_t k) {
+    if (!m->cap || !k || k == HMAP_TOMB) return;
+    for (size_t i = hmap_slot(m, k); m->e[i].k; i = (i + 1) & (m->cap - 1))
+        if (m->e[i].k == k) {
+            m->e[i].k = HMAP_TOMB;
+            return;
+        }
+}
+
+_Static_assert(sizeof(void *) == 8, "handles are stored as 64-bit keys");
+#define H(x) ((uint64_t)(uintptr_t)(x))
+
+static int want_second_level(const VkImageCreateInfo *info) {
+    if (!enabled("VIV_NO_VS_TS_FIX") || !g_image_format_props || info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+        info->imageType != VK_IMAGE_TYPE_2D || info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
+        (info->extent.width < 2 && info->extent.height < 2) ||
+        !(info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+        !(info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+        return 0;
+    /* External memory, a DRM modifier or a swapchain fixes the image's layout: leave any image
+     * that says more than the plain create info alone. */
+    if (info->pNext) return 0;
+    VkImageFormatProperties p;
+    return g_image_format_props(g_phys, info->format, info->imageType, info->tiling, info->usage, info->flags, &p) ==
+               VK_SUCCESS && p.maxMipLevels >= 2;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateImage(VkDevice device, const VkImageCreateInfo *info, const VkAllocationCallbacks *alloc, VkImage *image) {
-    VkResult r = ((PFN_vkCreateImage)next_gdpa(device, "vkCreateImage"))(device, info, alloc, image);
+    PFN_vkCreateImage next = (PFN_vkCreateImage)next_gdpa(device, "vkCreateImage");
+    VkResult r = VK_ERROR_UNKNOWN;
+    int padded = 0;
+    if (want_second_level(info)) {
+        VkImageCreateInfo two = *info;
+        two.mipLevels = 2;
+        r = next(device, &two, alloc, image);
+        padded = r == VK_SUCCESS;
+    }
+    if (r != VK_SUCCESS) r = next(device, info, alloc, image);
     if (r != VK_SUCCESS) return r;
     pthread_mutex_lock(&images_lock);
     if (n_images == cap_images) {
@@ -1229,7 +1340,7 @@ layer_CreateImage(VkDevice device, const VkImageCreateInfo *info, const VkAlloca
         }
     }
     if (n_images < cap_images)
-        images[n_images++] = (struct image_info){ *image, info->mipLevels, info->arrayLayers };
+        images[n_images++] = (struct image_info){ *image, info->mipLevels, info->arrayLayers, padded };
     pthread_mutex_unlock(&images_lock);
     return r;
 }
@@ -1251,14 +1362,14 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *info, const 
                       VkImageView *view) {
     PFN_vkCreateImageView next = (PFN_vkCreateImageView)next_gdpa(device, "vkCreateImageView");
     const VkImageSubresourceRange *r = &info->subresourceRange;
-    if (!enabled("VIV_NO_MIP_FIX") ||
-        (r->levelCount != VK_REMAINING_MIP_LEVELS && r->layerCount != VK_REMAINING_ARRAY_LAYERS))
-        return next(device, info, alloc, view);
-
     VkImageViewCreateInfo patched = *info;
+    int padded = 0;
     pthread_mutex_lock(&images_lock);
     for (size_t i = 0; i < n_images; i++)
         if (images[i].image == info->image) {
+            /* The hidden level must stay hidden, so its images never keep the sentinel. */
+            padded = images[i].padded;
+            if (!padded && !enabled("VIV_NO_MIP_FIX")) break;
             if (r->levelCount == VK_REMAINING_MIP_LEVELS && images[i].mip_levels > r->baseMipLevel)
                 patched.subresourceRange.levelCount = images[i].mip_levels - r->baseMipLevel;
             if (r->layerCount == VK_REMAINING_ARRAY_LAYERS && images[i].array_layers > r->baseArrayLayer)
@@ -1266,7 +1377,142 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *info, const 
             break;
         }
     pthread_mutex_unlock(&images_lock);
-    return next(device, &patched, alloc, view);
+    VkResult res = next(device, &patched, alloc, view);
+    if (res != VK_SUCCESS) return res;
+    VkImageView twin = VK_NULL_HANDLE;
+    if (padded && patched.subresourceRange.baseMipLevel == 0) {
+        VkImageViewCreateInfo two = patched;
+        two.subresourceRange.levelCount = 2;
+        if (next(device, &two, NULL, &twin) != VK_SUCCESS) twin = VK_NULL_HANDLE;
+    }
+    pthread_mutex_lock(&hmap_lock);
+    int stored = twin && hmap_put(&twin_views, H(*view), H(twin), 0);
+    if (!stored) hmap_del(&twin_views, H(*view)); /* a handle the driver handed out again */
+    pthread_mutex_unlock(&hmap_lock);
+    if (twin && !stored) ((PFN_vkDestroyImageView)next_gdpa(device, "vkDestroyImageView"))(device, twin, NULL);
+    return res;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroyImageView next = (PFN_vkDestroyImageView)next_gdpa(device, "vkDestroyImageView");
+    uint64_t twin = 0;
+    pthread_mutex_lock(&hmap_lock);
+    if (hmap_get(&twin_views, H(view), &twin, NULL)) hmap_del(&twin_views, H(view));
+    pthread_mutex_unlock(&hmap_lock);
+    if (twin) next(device, (VkImageView)(uintptr_t)twin, NULL);
+    next(device, view, alloc);
+}
+
+static int is_image_descriptor(VkDescriptorType t) {
+    return t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
+/* Stage flags of one binding of a set layout, 0 if unknown. */
+static VkShaderStageFlags binding_stages(VkDescriptorSetLayout layout, uint32_t binding, int *any_vertex_image) {
+    VkShaderStageFlags found = 0;
+    pthread_mutex_lock(&layouts_lock);
+    for (size_t i = 0; i < n_sets; i++) {
+        if (sets[i].layout != layout) continue;
+        for (uint32_t k = 0; k < sets[i].n; k++) {
+            const VkDescriptorSetLayoutBinding *b = &sets[i].bindings[k];
+            if (!is_image_descriptor(b->descriptorType) || !(b->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)) continue;
+            if (any_vertex_image) *any_vertex_image = 1;
+            if (b->binding == binding) found = b->stageFlags;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&layouts_lock);
+    return found;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *out) {
+    VkResult r = ((PFN_vkAllocateDescriptorSets)next_gdpa(device, "vkAllocateDescriptorSets"))(device, info, out);
+    if (r != VK_SUCCESS || !enabled("VIV_NO_VS_TS_FIX")) return r;
+    for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
+        int vertex_image = 0;
+        binding_stages(info->pSetLayouts[i], UINT32_MAX, &vertex_image);
+        pthread_mutex_lock(&hmap_lock);
+        if (vertex_image) hmap_put(&vs_sets, H(out[i]), H(info->pSetLayouts[i]), H(info->descriptorPool));
+        else hmap_del(&vs_sets, H(out[i])); /* a handle the driver handed out again */
+        pthread_mutex_unlock(&hmap_lock);
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_FreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t n, const VkDescriptorSet *list) {
+    pthread_mutex_lock(&hmap_lock);
+    for (uint32_t i = 0; i < n; i++) hmap_del(&vs_sets, H(list[i]));
+    pthread_mutex_unlock(&hmap_lock);
+    return ((PFN_vkFreeDescriptorSets)next_gdpa(device, "vkFreeDescriptorSets"))(device, pool, n, list);
+}
+
+static void forget_pool_sets(VkDescriptorPool pool) {
+    pthread_mutex_lock(&hmap_lock);
+    for (size_t i = 0; i < vs_sets.cap; i++)
+        if (vs_sets.e[i].k && vs_sets.e[i].k != HMAP_TOMB && vs_sets.e[i].b == H(pool)) vs_sets.e[i].k = HMAP_TOMB;
+    pthread_mutex_unlock(&hmap_lock);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_ResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
+    forget_pool_sets(pool);
+    return ((PFN_vkResetDescriptorPool)next_gdpa(device, "vkResetDescriptorPool"))(device, pool, flags);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyDescriptorPool(VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks *alloc) {
+    forget_pool_sets(pool);
+    ((PFN_vkDestroyDescriptorPool)next_gdpa(device, "vkDestroyDescriptorPool"))(device, pool, alloc);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_UpdateDescriptorSets(VkDevice device, uint32_t n_writes, const VkWriteDescriptorSet *writes, uint32_t n_copies,
+                           const VkCopyDescriptorSet *copies) {
+    PFN_vkUpdateDescriptorSets next = (PFN_vkUpdateDescriptorSets)next_gdpa(device, "vkUpdateDescriptorSets");
+    VkWriteDescriptorSet *patched = NULL;
+    VkDescriptorImageInfo **owned = NULL;
+    for (uint32_t i = 0; i < n_writes; i++) {
+        const VkWriteDescriptorSet *w = &writes[i];
+        if (!is_image_descriptor(w->descriptorType) || !w->pImageInfo) continue;
+        uint64_t layout = 0;
+        pthread_mutex_lock(&hmap_lock);
+        int tracked = hmap_get(&vs_sets, H(w->dstSet), &layout, NULL);
+        pthread_mutex_unlock(&hmap_lock);
+        if (!tracked ||
+            !(binding_stages((VkDescriptorSetLayout)(uintptr_t)layout, w->dstBinding, NULL) & VK_SHADER_STAGE_VERTEX_BIT))
+            continue;
+        VkDescriptorImageInfo *copy = NULL;
+        for (uint32_t k = 0; k < w->descriptorCount; k++) {
+            uint64_t twin = 0;
+            pthread_mutex_lock(&hmap_lock);
+            int has = hmap_get(&twin_views, H(w->pImageInfo[k].imageView), &twin, NULL);
+            pthread_mutex_unlock(&hmap_lock);
+            if (!has) continue;
+            if (!copy) {
+                if (!(copy = malloc(w->descriptorCount * sizeof *copy))) break;
+                memcpy(copy, w->pImageInfo, w->descriptorCount * sizeof *copy);
+            }
+            copy[k].imageView = (VkImageView)(uintptr_t)twin;
+        }
+        if (!copy) continue;
+        if (!patched) {
+            patched = malloc(n_writes * sizeof *patched);
+            owned = calloc(n_writes, sizeof *owned);
+            if (!patched || !owned) {
+                free(copy);
+                break;
+            }
+            memcpy(patched, writes, n_writes * sizeof *patched);
+        }
+        patched[i].pImageInfo = owned[i] = copy;
+    }
+    next(device, n_writes, patched && owned ? patched : writes, n_copies, copies);
+    for (uint32_t i = 0; owned && i < n_writes; i++) free(owned[i]);
+    free(owned);
+    free(patched);
 }
 
 static PFN_vkVoidFunction next_instance_fn(const char *core, const char *khr) {
@@ -1991,6 +2237,8 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *info,
     VkPhysicalDeviceProperties props;
     ((PFN_vkGetPhysicalDeviceProperties)gipa(g_instance, "vkGetPhysicalDeviceProperties"))(phys, &props);
     g_max_sampled_images = props.limits.maxPerStageDescriptorSampledImages;
+    g_phys = phys;
+    g_image_format_props = (PFN_vkGetPhysicalDeviceImageFormatProperties)gipa(g_instance, "vkGetPhysicalDeviceImageFormatProperties");
     PFN_vkCreateDevice create = (PFN_vkCreateDevice)gipa(NULL, "vkCreateDevice");
     VkResult r = create(phys, info, alloc, device);
     if (r == VK_SUCCESS) g_device = *device;
@@ -2055,6 +2303,12 @@ static PFN_vkVoidFunction device_hook(const char *name) {
     if (!strcmp(name, "vkCreateImage")) return (PFN_vkVoidFunction)layer_CreateImage;
     if (!strcmp(name, "vkDestroyImage")) return (PFN_vkVoidFunction)layer_DestroyImage;
     if (!strcmp(name, "vkCreateImageView")) return (PFN_vkVoidFunction)layer_CreateImageView;
+    if (!strcmp(name, "vkDestroyImageView")) return (PFN_vkVoidFunction)layer_DestroyImageView;
+    if (!strcmp(name, "vkAllocateDescriptorSets")) return (PFN_vkVoidFunction)layer_AllocateDescriptorSets;
+    if (!strcmp(name, "vkFreeDescriptorSets")) return (PFN_vkVoidFunction)layer_FreeDescriptorSets;
+    if (!strcmp(name, "vkResetDescriptorPool")) return (PFN_vkVoidFunction)layer_ResetDescriptorPool;
+    if (!strcmp(name, "vkDestroyDescriptorPool")) return (PFN_vkVoidFunction)layer_DestroyDescriptorPool;
+    if (!strcmp(name, "vkUpdateDescriptorSets")) return (PFN_vkVoidFunction)layer_UpdateDescriptorSets;
     return NULL;
 }
 
