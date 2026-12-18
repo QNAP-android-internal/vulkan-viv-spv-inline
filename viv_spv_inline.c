@@ -203,7 +203,7 @@ static int analyze(const uint32_t *code, size_t words, struct plan *p) {
         uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
         if (len == 0 || i + len > words) goto out;
         const uint32_t *w = &code[i];
-        if (op == OP_ENTRY_POINT && len > 2) {
+        if (op == OP_ENTRY_POINT && len > 3) { /* at least one word of name, which `entries` is sized for */
             entries[ne++] = w[2];
         } else if (op == OP_FUNCTION && len > 3) {
             f[nf].id = w[2];
@@ -987,7 +987,7 @@ static VkPipelineLayout trimmed_layout(VkDevice device, const VkGraphicsPipeline
     const struct pipeline_layout_info *pl = NULL;
     for (size_t i = 0; i < n_pipeline_layouts; i++)
         if (pipeline_layouts[i].layout == info->layout) pl = &pipeline_layouts[i];
-    if (!pl || n_stage != info->stageCount) goto out;
+    if (!pl || n_stage != info->stageCount || pl->n_sets > 16) goto out;
 
     VkDescriptorSetLayout new_sets[16];
     int changed = 0;
@@ -998,6 +998,7 @@ static VkPipelineLayout trimmed_layout(VkDevice device, const VkGraphicsPipeline
         new_sets[s] = pl->sets[s];
         if (!set) continue;
         VkDescriptorSetLayoutBinding *b = malloc((set->n ? set->n : 1) * sizeof *b);
+        if (!b) continue;
         int unused = 0;
         for (uint32_t i = 0; i < set->n; i++) {
             b[i] = set->bindings[i];
