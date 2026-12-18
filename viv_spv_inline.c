@@ -575,7 +575,9 @@ static pthread_rwlock_t compile_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 static void size_query_setup(void) {
     static const char name[] = "VSC_OPTION=";
-    if (vsc_value || !enabled("VIV_NO_SIZE_QUERY_FIX") || getenv("VSC_OPTION")) return;
+    /* An empty value is what this function leaves behind, and what a child process inherits. */
+    const char *set = getenv("VSC_OPTION");
+    if (vsc_value || !enabled("VIV_NO_SIZE_QUERY_FIX") || (set && *set)) return;
     char *entry = malloc(sizeof name + sizeof "-DCE:off");
     if (!entry) return;
     strcpy(entry, name);
