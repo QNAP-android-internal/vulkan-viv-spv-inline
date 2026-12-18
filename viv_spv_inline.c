@@ -1231,8 +1231,10 @@ static size_t n_images, cap_images;
  *    modifier, a format list), gets no hidden level and so no fix;
  *  - only writes through vkUpdateDescriptorSets are covered: not its copies, update templates
  *    or push descriptors;
- *  - a binding shared with the fragment stage can reach the unwritten level 1 if its sampler
- *    mip-filters a minified read;
+ *  - the hidden level is kept out of reach by also swapping a combined image sampler's sampler
+ *    for a twin that reads level 0 only; a sampler bound apart from the image, or an immutable
+ *    one, or one whose create info carries a pNext chain, is not swapped, so there a
+ *    mip-filtered minified read can reach the unwritten level;
  *  - an image the application made with more levels, read through a one-level view, is left. */
 static VkPhysicalDevice g_phys;
 static PFN_vkGetPhysicalDeviceImageFormatProperties g_image_format_props;
@@ -1246,6 +1248,8 @@ struct hmap {
 static pthread_mutex_t hmap_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct hmap twin_views; /* view -> two-level twin */
 static struct hmap vs_sets;    /* descriptor set with a vertex-visible image binding -> layout, pool */
+static struct hmap lod_samplers; /* sampler that can leave level 0 -> level-0-only twin (made on first use), its create info */
+static unsigned long n_padded, n_twin_writes; /* for VIV_SPV_INLINE_DEBUG */
 
 static size_t hmap_slot(const struct hmap *m, uint64_t k) {
     return (size_t)((k * 0x9E3779B97F4A7C15ull) >> 20) & (m->cap - 1);
@@ -1327,6 +1331,10 @@ layer_CreateImage(VkDevice device, const VkImageCreateInfo *info, const VkAlloca
         two.mipLevels = 2;
         r = next(device, &two, alloc, image);
         padded = r == VK_SUCCESS;
+        if (padded && debug())
+            fprintf(stderr, "viv_spv_inline: hidden level on %ux%u format %d usage 0x%x (%lu so far)\n",
+                    info->extent.width, info->extent.height, info->format, info->usage,
+                    __atomic_add_fetch(&n_padded, 1, __ATOMIC_RELAXED));
     }
     if (r != VK_SUCCESS) r = next(device, info, alloc, image);
     if (r != VK_SUCCESS) return r;
@@ -1402,6 +1410,57 @@ layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCall
     pthread_mutex_unlock(&hmap_lock);
     if (twin) next(device, (VkImageView)(uintptr_t)twin, NULL);
     next(device, view, alloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateSampler(VkDevice device, const VkSamplerCreateInfo *info, const VkAllocationCallbacks *alloc, VkSampler *sampler) {
+    VkResult r = ((PFN_vkCreateSampler)next_gdpa(device, "vkCreateSampler"))(device, info, alloc, sampler);
+    if (r != VK_SUCCESS) return r;
+    VkSamplerCreateInfo *keep = NULL;
+    /* A nearest mip filter stays on level 0 up to a LOD of 0.5; a linear one blends level 1 in
+     * from any LOD above 0. */
+    int leaves_level0 = info->maxLod > 0.25f || (info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR && info->maxLod > 0.0f);
+    if (!info->pNext && leaves_level0 && enabled("VIV_NO_VS_TS_FIX") && (keep = malloc(sizeof *keep))) {
+        /* Level 0 only, but still minFilter when minified: a maxLod of 0 would make every read a
+         * magnification. With the nearest level and a LOD of at most 0.25 that level is always 0. */
+        *keep = *info;
+        keep->mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        keep->maxLod = keep->maxLod > 0.25f ? 0.25f : keep->maxLod;
+        keep->minLod = keep->minLod > keep->maxLod ? keep->maxLod : keep->minLod;
+    }
+    pthread_mutex_lock(&hmap_lock);
+    int stored = keep && hmap_put(&lod_samplers, H(*sampler), 0, H(keep));
+    if (!stored) hmap_del(&lod_samplers, H(*sampler)); /* a handle the driver handed out again */
+    pthread_mutex_unlock(&hmap_lock);
+    if (!stored) free(keep);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroySampler next = (PFN_vkDestroySampler)next_gdpa(device, "vkDestroySampler");
+    uint64_t twin = 0, keep = 0;
+    pthread_mutex_lock(&hmap_lock);
+    if (hmap_get(&lod_samplers, H(sampler), &twin, &keep)) hmap_del(&lod_samplers, H(sampler));
+    pthread_mutex_unlock(&hmap_lock);
+    if (twin) next(device, (VkSampler)(uintptr_t)twin, NULL);
+    free((void *)(uintptr_t)keep);
+    next(device, sampler, alloc);
+}
+
+/* The level-0-only twin of a sampler, or the sampler itself if it has none. */
+static VkSampler level0_sampler(VkDevice device, VkSampler sampler) {
+    uint64_t twin = 0, keep = 0;
+    pthread_mutex_lock(&hmap_lock);
+    if (hmap_get(&lod_samplers, H(sampler), &twin, &keep) && !twin) {
+        VkSampler made;
+        if (((PFN_vkCreateSampler)next_gdpa(device, "vkCreateSampler"))(device, (void *)(uintptr_t)keep, NULL, &made) == VK_SUCCESS) {
+            if (hmap_put(&lod_samplers, H(sampler), H(made), keep)) twin = H(made);
+            else ((PFN_vkDestroySampler)next_gdpa(device, "vkDestroySampler"))(device, made, NULL);
+        }
+    }
+    pthread_mutex_unlock(&hmap_lock);
+    return twin ? (VkSampler)(uintptr_t)twin : sampler;
 }
 
 static int is_image_descriptor(VkDescriptorType t) {
@@ -1496,6 +1555,11 @@ layer_UpdateDescriptorSets(VkDevice device, uint32_t n_writes, const VkWriteDesc
                 memcpy(copy, w->pImageInfo, w->descriptorCount * sizeof *copy);
             }
             copy[k].imageView = (VkImageView)(uintptr_t)twin;
+            if (w->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && copy[k].sampler)
+                copy[k].sampler = level0_sampler(device, copy[k].sampler);
+            unsigned long n = __atomic_add_fetch(&n_twin_writes, 1, __ATOMIC_RELAXED);
+            if (!(n & (n - 1)) && debug())
+                fprintf(stderr, "viv_spv_inline: %lu vertex-visible descriptor(s) given a two-level view\n", n);
         }
         if (!copy) continue;
         if (!patched) {
@@ -2309,6 +2373,8 @@ static PFN_vkVoidFunction device_hook(const char *name) {
     if (!strcmp(name, "vkResetDescriptorPool")) return (PFN_vkVoidFunction)layer_ResetDescriptorPool;
     if (!strcmp(name, "vkDestroyDescriptorPool")) return (PFN_vkVoidFunction)layer_DestroyDescriptorPool;
     if (!strcmp(name, "vkUpdateDescriptorSets")) return (PFN_vkVoidFunction)layer_UpdateDescriptorSets;
+    if (!strcmp(name, "vkCreateSampler")) return (PFN_vkVoidFunction)layer_CreateSampler;
+    if (!strcmp(name, "vkDestroySampler")) return (PFN_vkVoidFunction)layer_DestroySampler;
     return NULL;
 }
 
