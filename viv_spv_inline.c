@@ -895,18 +895,29 @@ layer_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCrea
     struct set_info s = { *layout, info->flags, NULL, NULL, info->bindingCount };
     s.bindings = calloc(s.n ? s.n : 1, sizeof *s.bindings);
     size_t n_samplers = 0;
+    /* pImmutableSamplers means something for these two types only; for any other the
+     * application may leave it uninitialized. */
+#define HAS_SAMPLERS(b) ((b).pImmutableSamplers && ((b).descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || \
+                                                   (b).descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
     for (uint32_t i = 0; i < s.n; i++)
-        if (info->pBindings[i].pImmutableSamplers) n_samplers += info->pBindings[i].descriptorCount;
+        if (HAS_SAMPLERS(info->pBindings[i])) n_samplers += info->pBindings[i].descriptorCount;
     s.samplers = calloc(n_samplers ? n_samplers : 1, sizeof *s.samplers);
+    if (!s.bindings || !s.samplers) {
+        free(s.bindings);
+        free(s.samplers);
+        return r;
+    }
     n_samplers = 0;
     for (uint32_t i = 0; i < s.n; i++) {
         s.bindings[i] = info->pBindings[i];
+        if (!HAS_SAMPLERS(s.bindings[i])) s.bindings[i].pImmutableSamplers = NULL;
         if (s.bindings[i].pImmutableSamplers) {
             memcpy(s.samplers + n_samplers, s.bindings[i].pImmutableSamplers, s.bindings[i].descriptorCount * sizeof *s.samplers);
             s.bindings[i].pImmutableSamplers = s.samplers + n_samplers;
             n_samplers += s.bindings[i].descriptorCount;
         }
     }
+#undef HAS_SAMPLERS
     pthread_mutex_lock(&layouts_lock);
     push_set(s);
     pthread_mutex_unlock(&layouts_lock);
