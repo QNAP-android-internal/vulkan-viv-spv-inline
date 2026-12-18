@@ -226,7 +226,8 @@ static char *keep_globals(const char *src) {
             struct span d = next_word(src, i + 1, len);
             if (d.len >= 2 && !memcmp(src + d.at, "if", 2)) cond++;
             else if (d.len == 5 && !memcmp(src + d.at, "endif", 5)) cond--;
-            while (i < len && (src[i] != '\n' || src[i - 1] == '\\')) i++;
+            /* to the end of the directive; a backslash continues it, also before CR LF */
+            while (i < len && (src[i] != '\n' || src[i - 1] == '\\' || (src[i - 1] == '\r' && src[i - 2] == '\\'))) i++;
             if (!depth && !paren) stmt = i + 1;
             continue;
         }
