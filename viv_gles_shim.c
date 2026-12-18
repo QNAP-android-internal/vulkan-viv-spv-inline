@@ -93,6 +93,7 @@ void gbm_device_destroy(void *device) {
 #define GL_TEXTURE 0x1702
 #define GL_MULTIPLY_KHR 0x9294
 #define GL_HSL_LUMINOSITY_KHR 0x92B0
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE 0x8CD3
 #define MAX_TEX 65536
 
 static unsigned char tex2d[MAX_TEX / 8];
@@ -115,7 +116,7 @@ static void touch_blend_target(void) {
     static void (*bind)(unsigned, unsigned);
     static void (*get_par)(unsigned, unsigned, int *);
     static void (*set_par)(unsigned, unsigned, int);
-    int fbo = 0, type = 0, name = 0, bound = 0, filter = 0;
+    int fbo = 0, type = 0, name = 0, bound = 0, filter = 0, face = 0;
     if (!set_par) {
         get_int = gl_fn("glGetIntegerv");
         get_att = gl_fn("glGetFramebufferAttachmentParameteriv");
@@ -130,6 +131,10 @@ static void touch_blend_target(void) {
     if (type != GL_TEXTURE) return;
     get_att(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
     if (name <= 0 || name >= MAX_TEX || !(tex2d[name / 8] & (1 << (name % 8)))) return;
+    /* Texture names belong to a share group and the marks to the process: another context may
+     * have a cube map under a name marked 2D here, and binding that as 2D is an error. */
+    get_att(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, &face);
+    if (face) return;
     get_int(GL_TEXTURE_BINDING_2D, &bound);
     bind(GL_TEXTURE_2D, name);
     get_par(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
