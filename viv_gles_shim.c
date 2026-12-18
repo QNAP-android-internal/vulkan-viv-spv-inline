@@ -162,7 +162,6 @@ void glBlendEquation(unsigned mode) {
 #define GL_COMPILE_STATUS 0x8B81
 #define MAX_GLOBALS 32
 #define MAX_FUNCS 128
-#define MAX_PENDING 32
 
 struct span { size_t at, len; };
 
@@ -290,34 +289,6 @@ static char *keep_globals(const char *src) {
     return NULL;
 }
 
-static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { void *context; unsigned shader; char *original; } pending[MAX_PENDING];
-static unsigned pending_next;
-
-static char *swap_pending(unsigned shader, char *original) {
-    static void *(*current)(void);
-    char *old = NULL;
-    if (!current) current = driver_fn("libEGL.so.1", "eglGetCurrentContext");
-    void *context = current ? current() : NULL;
-    pthread_mutex_lock(&pending_lock);
-    for (int i = 0; i < MAX_PENDING; i++)
-        if (pending[i].original && pending[i].shader == shader && pending[i].context == context) {
-            old = pending[i].original;
-            pending[i].original = NULL;
-        }
-    if (original) {
-        unsigned slot = 0;
-        while (slot < MAX_PENDING && pending[slot].original) slot++;
-        if (slot == MAX_PENDING) slot = pending_next++ % MAX_PENDING;
-        free(pending[slot].original);
-        pending[slot].context = context;
-        pending[slot].shader = shader;
-        pending[slot].original = original;
-    }
-    pthread_mutex_unlock(&pending_lock);
-    return old;
-}
-
 void glShaderSource(unsigned shader, int count, const char *const *string, const int *length) {
     static void (*real)(unsigned, int, const char *const *, const int *);
     if (!real) real = gl_fn("glShaderSource");
@@ -338,36 +309,28 @@ void glShaderSource(unsigned shader, int count, const char *const *string, const
     }
     if (!fixed) {
         free(joined);
-        free(swap_pending(shader, NULL));
         real(shader, count, string, length);
         return;
     }
-    const char *one = fixed;
-    free(swap_pending(shader, joined));
-    real(shader, 1, &one, NULL);
-    free(fixed);
-}
-
-void glCompileShader(unsigned shader) {
-    static void (*real)(unsigned);
-    static void (*source)(unsigned, int, const char *const *, const int *);
+    /* Try the rewritten text now and go back to the original if it does not compile. Doing it
+     * here needs no record of the original that a later glCompileShader would have to find,
+     * from whichever context or thread it is called. The application compiles again. */
+    static void (*compile)(unsigned);
     static void (*get)(unsigned, unsigned, int *);
-    if (!real) {
-        real = gl_fn("glCompileShader");
-        source = gl_fn("glShaderSource");
+    if (!compile) {
+        compile = gl_fn("glCompileShader");
         get = gl_fn("glGetShaderiv");
     }
-    if (!real) return;
-    real(shader);
-    char *original = swap_pending(shader, NULL);
-    int ok = 1;
-    if (original && source && get) get(shader, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        const char *one = original;
-        source(shader, 1, &one, NULL);
-        real(shader);
+    const char *one = fixed;
+    int ok = 0;
+    if (compile && get) {
+        real(shader, 1, &one, NULL);
+        compile(shader);
+        get(shader, GL_COMPILE_STATUS, &ok);
     }
-    free(original);
+    if (!ok) real(shader, count, string, length);
+    free(joined);
+    free(fixed);
 }
 
 void (*eglGetProcAddress(const char *name))(void) {
@@ -379,6 +342,5 @@ void (*eglGetProcAddress(const char *name))(void) {
     if (!strcmp(name, "glDeleteTextures")) return (void (*)(void))glDeleteTextures;
     if (!strcmp(name, "glBlendEquation")) return (void (*)(void))glBlendEquation;
     if (!strcmp(name, "glShaderSource")) return (void (*)(void))glShaderSource;
-    if (!strcmp(name, "glCompileShader")) return (void (*)(void))glCompileShader;
     return fn;
 }
