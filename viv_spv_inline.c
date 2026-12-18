@@ -645,6 +645,89 @@ static void record_module(VkShaderModule module, const uint32_t *code, size_t wo
     pthread_mutex_unlock(&layouts_lock);
 }
 
+/* VIV-17: a draw crashes when a vertex shader declares an image or sampler that is bound to an
+ * image with an attachment usage, even if the shader never reads it. In a module whose entry
+ * points are all vertex shaders, drop UniformConstant variables nothing refers to, with their
+ * names, decorations and entry-point interface slots. Any other word equal to the id counts as a
+ * use, so a coincidental literal only keeps a variable. */
+#define MODEL_VERTEX 0
+#define OP_DECORATE_ID 332
+#define OP_DECORATE_STRING 5632
+static int annotates(uint32_t op) {
+    return op == OP_NAME || op == OP_DECORATE || op == OP_DECORATE_ID || op == OP_DECORATE_STRING;
+}
+
+static uint32_t *strip_vertex_decls(const uint32_t *code, size_t *words_io, int *count) {
+    size_t words = *words_io;
+    *count = 0;
+    if (words < 5) return NULL;
+    uint32_t bound = code[3];
+    int n_entry = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        if (!len || i + len > words) return NULL;
+        if (op == OP_ENTRY_POINT) {
+            if (len < 3 || code[i + 1] != MODEL_VERTEX) return NULL;
+            n_entry++;
+        }
+        i += len;
+    }
+    if (!n_entry) return NULL;
+    unsigned char *cand = calloc(bound, 1);
+    if (!cand) return NULL;
+    for (size_t i = 5; i < words; i += code[i] >> 16)
+        if ((code[i] & 0xffff) == OP_VARIABLE && (code[i] >> 16) >= 4 && code[i + 2] < bound &&
+            code[i + 3] == SC_UNIFORM_CONSTANT)
+            cand[code[i + 2]] = 1;
+    for (size_t i = 5; i < words; i += code[i] >> 16) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        if (op == OP_ENTRY_POINT || annotates(op)) continue;
+        for (uint32_t k = 1; k < len; k++) {
+            uint32_t id = code[i + k];
+            if (id >= bound || !cand[id]) continue;
+            if (op == OP_VARIABLE && k == 2) continue; /* its own result id */
+            cand[id] = 0;
+        }
+    }
+    int n = 0;
+    for (uint32_t id = 0; id < bound; id++) n += cand[id];
+    if (!n) {
+        free(cand);
+        return NULL;
+    }
+    uint32_t *out = malloc(words * sizeof *out);
+    if (!out) {
+        free(cand);
+        return NULL;
+    }
+    memcpy(out, code, 5 * sizeof *out);
+    size_t o = 5;
+    for (size_t i = 5; i < words;) {
+        const uint32_t *w = code + i;
+        uint32_t op = w[0] & 0xffff, len = w[0] >> 16;
+        i += len;
+        if (op == OP_VARIABLE && len >= 4 && w[2] < bound && cand[w[2]]) continue;
+        if (annotates(op) && len >= 2 && w[1] < bound && cand[w[1]]) continue;
+        if (op == OP_ENTRY_POINT) {
+            size_t start = o, k = 3;
+            while (k < len && (w[k] & 0xff000000) && (w[k] & 0xff0000) && (w[k] & 0xff00) && (w[k] & 0xff)) k++;
+            k++; /* the word holding the name's terminating NUL */
+            memcpy(out + o, w, (k < len ? k : len) * sizeof *out);
+            o += k < len ? k : len;
+            for (; k < len; k++)
+                if (!(w[k] < bound && cand[w[k]])) out[o++] = w[k];
+            out[start] = (uint32_t)(o - start) << 16 | op;
+            continue;
+        }
+        memcpy(out + o, w, len * sizeof *out);
+        o += len;
+    }
+    free(cand);
+    *words_io = o;
+    *count = n;
+    return out;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
                          const VkAllocationCallbacks *alloc, VkShaderModule *module) {
@@ -668,9 +751,12 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     int nunload = 0;
     uint32_t *un = enabled("VIV_SPV_NO_UNLOAD") ? unload(fin, &fin_words, &nunload) : NULL;
     if (un) fin = un;
+    int ndecl = 0;
+    uint32_t *vd = enabled("VIV_SPV_NO_VS_DECL_STRIP") ? strip_vertex_decls(fin, &fin_words, &ndecl) : NULL;
+    if (vd) fin = vd;
     if (debug() && fin != info->pCode)
-        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d)\n",
-                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload);
+        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d vsdecl=%d)\n",
+                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload, ndecl);
     VkShaderModuleCreateInfo patched = *info;
     patched.codeSize = fin_words * 4;
     patched.pCode = fin;
@@ -681,6 +767,7 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     if (r == VK_SUCCESS) record_module(*module, fin, fin_words, size_query);
     if (rewritten) spvBinaryDestroy(rewritten);
     free(un);
+    free(vd);
     return r;
 }
 
