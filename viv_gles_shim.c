@@ -13,7 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int enabled(const char *off_var) { return getenv(off_var) == NULL; }
+/* Each switch is read once: gcoOS_Allocate is called often, and getenv is not safe against a
+ * concurrent setenv. */
+#define enabled(off_var) ({ static int on_ = -1; if (on_ < 0) on_ = getenv(off_var) == NULL; on_; })
 
 static void *driver_fn(const char *library, const char *name) {
     void *fn = dlsym(RTLD_NEXT, name);
