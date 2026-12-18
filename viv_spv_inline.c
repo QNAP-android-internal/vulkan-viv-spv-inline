@@ -601,14 +601,76 @@ static void compile_end(int size_query) {
     pthread_rwlock_unlock(&compile_lock);
 }
 
-static int has_size_query(const uint32_t *code, size_t words) {
-    for (size_t i = 5; i < words;) {
+#define OP_IMAGE 100
+#define OP_SAMPLED_IMAGE 86
+/* textureSize(sampler2D(tex, smp)) is OpImage of an OpSampledImage under the query. It answers
+ * 1x1 even with -DCE:off, and destroying the pipeline then frees a bad pointer in libVSC. Query
+ * the image the OpSampledImage was made from instead, which is the form -DCE:off fixes. */
+static uint32_t *direct_size_query(const uint32_t *code, size_t words, int *count) {
+    *count = 0;
+    if (words < 5) return NULL;
+    uint32_t bound = code[3];
+    uint16_t *def_op = calloc(bound, sizeof *def_op);
+    uint32_t *def_arg = calloc(bound, sizeof *def_arg);
+    uint32_t *out = NULL;
+    for (size_t i = 5; i < words && def_op && def_arg;) {
         uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
-        if (!len) break;
-        if (op == OP_IMAGE_QUERY_SIZE_LOD || op == OP_IMAGE_QUERY_SIZE) return 1;
+        if (!len || i + len > words) break;
+        if ((op == OP_IMAGE || op == OP_SAMPLED_IMAGE) && len >= 4 && code[i + 2] < bound) {
+            def_op[code[i + 2]] = op;
+            def_arg[code[i + 2]] = code[i + 3];
+        }
+        if ((op == OP_IMAGE_QUERY_SIZE_LOD || op == OP_IMAGE_QUERY_SIZE) && len >= 4) {
+            uint32_t q = code[i + 3];
+            if (q < bound && def_op[q] == OP_IMAGE && def_arg[q] < bound && def_op[def_arg[q]] == OP_SAMPLED_IMAGE) {
+                if (!out && !(out = malloc(words * sizeof *out))) break;
+                if (!*count) memcpy(out, code, words * sizeof *out);
+                out[i + 3] = def_arg[def_arg[q]];
+                ++*count;
+            }
+        }
         i += len;
     }
-    return 0;
+    free(def_op);
+    free(def_arg);
+    if (!*count) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* Only a size query on an image bound apart from its sampler answers 1x1; one on a combined image
+ * sampler answers right, and compiling it with -DCE:off makes a vertex shader that queries an
+ * attachment image crash in vkCmdDraw (VIV-17). So skip queries whose image is OpImage of an
+ * OpLoad, which is a combined image sampler variable. Anything else, including OpImage of an
+ * OpSampledImage or of a function parameter, still counts. The answer is for the whole module: one
+ * that has both kinds of query is still compiled with -DCE:off. */
+static int has_size_query(const uint32_t *code, size_t words) {
+    if (words < 5) return 0;
+    uint32_t bound = code[3];
+    uint16_t *def_op = calloc(bound, sizeof *def_op);
+    uint32_t *def_arg = calloc(bound, sizeof *def_arg);
+    int found = 0;
+    for (size_t i = 5; i < words && def_op && def_arg && !found;) {
+        uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+        if (!len || i + len > words) break;
+        if ((op == OP_LOAD || op == OP_IMAGE) && len >= 4 && code[i + 2] < bound) {
+            def_op[code[i + 2]] = op;
+            def_arg[code[i + 2]] = code[i + 3];
+        }
+        if ((op == OP_IMAGE_QUERY_SIZE_LOD || op == OP_IMAGE_QUERY_SIZE) && len >= 4) {
+            uint32_t img = code[i + 3];
+            int combined = img < bound && def_op[img] == OP_IMAGE && def_arg[img] < bound &&
+                           def_op[def_arg[img]] == OP_LOAD;
+            found = !combined;
+        }
+        i += len;
+    }
+    if (!def_op || !def_arg) found = 1; /* out of memory: keep the old, broader behaviour */
+    free(def_op);
+    free(def_arg);
+    return found;
 }
 
 static void record_module(VkShaderModule module, const uint32_t *code, size_t words, int size_query) {
@@ -754,9 +816,12 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     int ndecl = 0;
     uint32_t *vd = enabled("VIV_SPV_NO_VS_DECL_STRIP") ? strip_vertex_decls(fin, &fin_words, &ndecl) : NULL;
     if (vd) fin = vd;
+    int nsize = 0;
+    uint32_t *dq = enabled("VIV_NO_SIZE_QUERY_FIX") ? direct_size_query(fin, fin_words, &nsize) : NULL;
+    if (dq) fin = dq;
     if (debug() && fin != info->pCode)
-        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d vsdecl=%d)\n",
-                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload, ndecl);
+        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d vsdecl=%d size=%d)\n",
+                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload, ndecl, nsize);
     VkShaderModuleCreateInfo patched = *info;
     patched.codeSize = fin_words * 4;
     patched.pCode = fin;
@@ -768,6 +833,7 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     if (rewritten) spvBinaryDestroy(rewritten);
     free(un);
     free(vd);
+    free(dq);
     return r;
 }
 
