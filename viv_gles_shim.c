@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * LD_PRELOAD shim for imx-gpu-viv 6.4.11 GLES/EGL defects: two heap errors,
- * stale advanced blend output and module-scope variables lost across a call.
+ * stale advanced blend output, module-scope variables lost across a call and
+ * for loops with a continue and no increment that are compiled wrong.
  *
  * gcc -O2 -fPIC -shared -o libviv_gles_shim.so viv_gles_shim.c -ldl
  */
@@ -297,15 +298,62 @@ static char *keep_globals(const char *src) {
     return NULL;
 }
 
+/* A for loop with no increment expression and a continue in its body crashes the link when the
+ * continue ends the body, and otherwise loops forever on the GPU, which then takes a reboot.
+ * With a constant as the increment the same loop compiles correctly, so write one into every
+ * such header, whatever the body and the GLSL version. Returns the new text, or NULL if
+ * nothing changed or there is no memory.
+ * Limits: a header that a preprocessor directive or a line continuation runs through, and a
+ * loop written through a macro, are left alone. */
+static char *fill_increment(const char *src) {
+    size_t len = strlen(src);
+    /* one more byte for each header changed, and that is at least "for(;)" */
+    char *out = malloc(len + len / 6 + 1), *o = out, last = 0;
+    int keyword = 0, depth = 0, touched = 0; /* depth: parentheses open in a for header */
+    if (!out) return NULL;
+    for (size_t i = 0; i < len; i++) {
+        char c = src[i];
+        if (c == '/' && (src[i + 1] == '/' || src[i + 1] == '*')) {
+            const char *e = src[i + 1] == '/' ? strchr(src + i, '\n') : strstr(src + i + 2, "*/");
+            size_t stop = !e ? len : (size_t)(e - src) + (src[i + 1] == '*' ? 2 : 0);
+            memcpy(o, src + i, stop - i);
+            o += stop - i;
+            i = stop - 1;
+            continue;
+        }
+        if (depth) {
+            if (c == '(') depth++;
+            else if (c == '#') depth = 0;
+            else if (c == ')' && !--depth && last == ';') {
+                *o++ = '0';
+                touched = 1;
+            }
+            if (!isspace((unsigned char)c)) last = c;
+        } else if (keyword && c == '(') {
+            depth = 1;
+            last = c;
+        }
+        if (!isspace((unsigned char)c)) /* the r of a for that is a word of its own */
+            keyword = !depth && i >= 2 && !memcmp(src + i - 2, "for", 3) &&
+                      (i == 2 || !ident_char(src[i - 3])) && !ident_char(src[i + 1]);
+        *o++ = c;
+    }
+    *o = 0;
+    if (touched) return out;
+    free(out);
+    return NULL;
+}
+
 void glShaderSource(unsigned shader, int count, const char *const *string, const int *length) {
     static void (*real)(unsigned, int, const char *const *, const int *);
     if (!real) real = gl_fn("glShaderSource");
     if (!real) return;
-    char *joined = NULL, *fixed = NULL;
+    char *joined = NULL, *filled = NULL, *fixed = NULL;
+    int keep = enabled("VIV_NO_GLOBAL_KEEP"), fill = enabled("VIV_NO_LOOP_INCREMENT");
     size_t total = 0;
     for (int i = 0; string && i < count; i++)
         total += !string[i] ? 0 : length && length[i] >= 0 ? (size_t)length[i] : strlen(string[i]);
-    if (total && enabled("VIV_NO_GLOBAL_KEEP") && (joined = malloc(total + 1))) {
+    if (total && (keep || fill) && (joined = malloc(total + 1))) {
         char *o = joined;
         for (int i = 0; i < count; i++) {
             size_t n = !string[i] ? 0 : length && length[i] >= 0 ? (size_t)length[i] : strlen(string[i]);
@@ -313,31 +361,33 @@ void glShaderSource(unsigned shader, int count, const char *const *string, const
             o += n;
         }
         *o = 0;
-        fixed = strlen(joined) == total ? keep_globals(joined) : NULL;
+        if (strlen(joined) == total) {
+            if (fill) filled = fill_increment(joined);
+            if (keep) fixed = keep_globals(filled ? filled : joined);
+        }
     }
-    if (!fixed) {
+    if (!fixed && !filled) {
         free(joined);
         real(shader, count, string, length);
         return;
     }
-    /* Try the rewritten text now and go back to the original if it does not compile. Doing it
-     * here needs no record of the original that a later glCompileShader would have to find,
+    /* Try the rewritten text now and go back if it does not compile: to the text with only the
+     * increments filled in when the assignments were what failed, else to the original. Doing
+     * it here needs no record of the original that a later glCompileShader would have to find,
      * from whichever context or thread it is called. The application compiles again. */
-    static void (*compile)(unsigned);
-    static void (*get)(unsigned, unsigned, int *);
-    if (!compile) {
-        compile = gl_fn("glCompileShader");
-        get = gl_fn("glGetShaderiv");
-    }
-    const char *one = fixed;
+    void (*compile)(unsigned) = gl_fn("glCompileShader");
+    void (*get)(unsigned, unsigned, int *) = gl_fn("glGetShaderiv");
+    const char *texts[] = { fixed, filled };
     int ok = 0;
-    if (compile && get) {
-        real(shader, 1, &one, NULL);
+    for (int i = 0; i < 2 && !ok && compile && get; i++) {
+        if (!texts[i]) continue;
+        real(shader, 1, &texts[i], NULL);
         compile(shader);
         get(shader, GL_COMPILE_STATUS, &ok);
     }
     if (!ok) real(shader, count, string, length);
     free(joined);
+    free(filled);
     free(fixed);
 }
 
