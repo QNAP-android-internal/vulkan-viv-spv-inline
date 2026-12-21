@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * LD_PRELOAD shim for imx-gpu-viv 6.4.11 GLES/EGL defects: two heap errors,
- * stale advanced blend output, module-scope variables lost across a call and
- * for loops with a continue and no increment that are compiled wrong.
+ * stale advanced blend output, module-scope variables lost across a call,
+ * for loops with a continue and no increment that are compiled wrong and
+ * gradients that come out speckled with mediump floats.
  *
  * gcc -O2 -fPIC -shared -o libviv_gles_shim.so viv_gles_shim.c -ldl
  */
@@ -344,16 +345,36 @@ static char *fill_increment(const char *src) {
     return NULL;
 }
 
+/* With mediump as the default float precision Impeller's gradient shaders draw stray pixels
+ * along the colour stops. With highp they draw none, and the GPU runs both at the same speed,
+ * so make highp the default wherever a shader asks for mediump. Variables that name mediump
+ * themselves keep it. Changes the text in place and returns whether it did. */
+static int raise_precision(char *s) {
+    int touched = 0;
+    for (char *p = s; (p = strstr(p, "mediump")); p += 7) {
+        char *b = p, *a = p + 7;
+        while (b > s && isspace((unsigned char)b[-1])) b--;
+        while (isspace((unsigned char)*a)) a++;
+        if (b == p || a == p + 7 || b - s < 9 || memcmp(b - 9, "precision", 9) ||
+            (b - s > 9 && ident_char(b[-10])) || strncmp(a, "float", 5) || ident_char(a[5]))
+            continue;
+        memcpy(p, "highp  ", 7);
+        touched = 1;
+    }
+    return touched;
+}
+
 void glShaderSource(unsigned shader, int count, const char *const *string, const int *length) {
     static void (*real)(unsigned, int, const char *const *, const int *);
     if (!real) real = gl_fn("glShaderSource");
     if (!real) return;
     char *joined = NULL, *filled = NULL, *fixed = NULL;
     int keep = enabled("VIV_NO_GLOBAL_KEEP"), fill = enabled("VIV_NO_LOOP_INCREMENT");
+    int raise = enabled("VIV_NO_HIGH_PRECISION"), raised = 0;
     size_t total = 0;
     for (int i = 0; string && i < count; i++)
         total += !string[i] ? 0 : length && length[i] >= 0 ? (size_t)length[i] : strlen(string[i]);
-    if (total && (keep || fill) && (joined = malloc(total + 1))) {
+    if (total && (keep || fill || raise) && (joined = malloc(total + 1))) {
         char *o = joined;
         for (int i = 0; i < count; i++) {
             size_t n = !string[i] ? 0 : length && length[i] >= 0 ? (size_t)length[i] : strlen(string[i]);
@@ -362,24 +383,25 @@ void glShaderSource(unsigned shader, int count, const char *const *string, const
         }
         *o = 0;
         if (strlen(joined) == total) {
+            if (raise) raised = raise_precision(joined);
             if (fill) filled = fill_increment(joined);
             if (keep) fixed = keep_globals(filled ? filled : joined);
         }
     }
-    if (!fixed && !filled) {
+    if (!fixed && !filled && !raised) {
         free(joined);
         real(shader, count, string, length);
         return;
     }
-    /* Try the rewritten text now and go back if it does not compile: to the text with only the
-     * increments filled in when the assignments were what failed, else to the original. Doing
+    /* Try the rewritten text now and go back if it does not compile: first to the text without
+     * the assignments, then to the one with only the precision raised, then to the original. Doing
      * it here needs no record of the original that a later glCompileShader would have to find,
      * from whichever context or thread it is called. The application compiles again. */
     void (*compile)(unsigned) = gl_fn("glCompileShader");
     void (*get)(unsigned, unsigned, int *) = gl_fn("glGetShaderiv");
-    const char *texts[] = { fixed, filled };
+    const char *texts[] = { fixed, filled, raised ? joined : NULL };
     int ok = 0;
-    for (int i = 0; i < 2 && !ok && compile && get; i++) {
+    for (int i = 0; i < 3 && !ok && compile && get; i++) {
         if (!texts[i]) continue;
         real(shader, 1, &texts[i], NULL);
         compile(shader);
