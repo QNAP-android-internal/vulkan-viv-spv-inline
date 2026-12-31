@@ -18,6 +18,7 @@
 #define OP_TYPE_STRUCT 30
 #define OP_TYPE_POINTER 32
 #define OP_CONSTANT 43
+#define OP_LABEL 248
 #define OP_FUNCTION 54
 #define OP_FUNCTION_PARAMETER 55
 #define OP_FUNCTION_END 56
@@ -792,6 +793,123 @@ static uint32_t *strip_vertex_decls(const uint32_t *code, size_t *words_io, int 
     return out;
 }
 
+/* A fragment shader that reads a texture at a gl_FragCoord flipped by a uniform, and works the
+ * flipped position out again twice or more, has its whole draw mirrored top to bottom, scissor
+ * included. Skia writes such shaders for a dithered gradient under a rounded clip. The position
+ * has to be one value all the way to the last instruction, so turn every repeat within a block
+ * into an OpCopyObject of the first. Nothing else is edited: ids, uses and decorations stay.
+ * Only modules that load FragCoord more than once are touched. Comparisons are left alone, as
+ * VIV-19 crashes when the result of one is used twice. */
+#define OP_COPY_OBJECT 83
+#define DECORATION_RELAXED_PRECISION 0
+#define DECORATION_BUFFER_BLOCK 3
+#define DECORATION_BUILTIN 11
+#define BUILTIN_FRAG_COORD 15
+#define MODEL_FRAGMENT 4
+#define SEEN_BUCKETS 256
+
+struct seen_ins {
+    size_t at;
+    uint32_t next; /* index + 1 in the same bucket */
+};
+
+/* The words of a side-effect-free instruction that are ids: [3, end); 0 for any other opcode. */
+static uint32_t pure_ids(uint32_t op, uint32_t len) {
+    switch (op) {
+    case OP_LOAD: return len == 4 ? 4 : 0; /* no memory operands */
+    case OP_COMPOSITE_EXTRACT: return len > 4 ? 4 : 0;
+    case 79: return len > 5 ? 5 : 0; /* OpVectorShuffle */
+    case OP_ACCESS_CHAIN: case OP_IN_BOUNDS_ACCESS_CHAIN: case OP_COMPOSITE_CONSTRUCT:
+    case 127: /* OpFNegate */ case OP_F_ADD: case OP_F_SUB: case 133: /* OpFMul */
+    case OP_VECTOR_TIMES_SCALAR: case 145: /* OpMatrixTimesVector */
+        return len > 3 ? len : 0;
+    default: return 0;
+    }
+}
+
+static uint32_t *merge_repeats(const uint32_t *code, size_t *words_io, int *count) {
+    size_t words = *words_io, o = 5;
+    *count = 0;
+    if (words < 5) return NULL;
+    uint32_t bound = code[3], frag_coord = 0, n_seen = 0, bucket[SEEN_BUCKETS] = {0};
+    int loads = 0, fragment = 0, buffer_block = 0, in_fn = 0, n = 0;
+    for (size_t i = 5; i < words;) {
+        const uint32_t *w = &code[i];
+        uint32_t op = w[0] & 0xffff, len = w[0] >> 16;
+        if (!len || i + len > words) return NULL;
+        if (op == OP_ENTRY_POINT && len > 1 && w[1] == MODEL_FRAGMENT) fragment = 1;
+        if (op == OP_DECORATE && len == 4 && w[2] == DECORATION_BUILTIN && w[3] == BUILTIN_FRAG_COORD) frag_coord = w[1];
+        if (op == OP_DECORATE && len == 3 && w[2] == DECORATION_BUFFER_BLOCK) buffer_block = 1;
+        if (op == OP_LOAD && len == 4 && frag_coord && w[3] == frag_coord) loads++;
+        i += len;
+    }
+    if (!fragment || loads < 2) return NULL;
+    /* same[id]: the id it repeats. deco: 1 relaxed, 2 anything else. */
+    uint32_t *same = malloc(bound * sizeof *same);
+    unsigned char *deco = calloc(bound, 1), *constant = calloc(bound, 1);
+    struct seen_ins *seen = malloc((words / 4 + 1) * sizeof *seen);
+    uint32_t *out = malloc(words * sizeof *out);
+    if (!same || !deco || !constant || !seen || !out) goto fail;
+    for (uint32_t id = 0; id < bound; id++) same[id] = id;
+    memcpy(out, code, 5 * sizeof *out);
+    for (size_t i = 5; i < words;) {
+        const uint32_t *w = &code[i];
+        uint32_t op = w[0] & 0xffff, len = w[0] >> 16, ids = 0;
+        i += len;
+        memcpy(&out[o], w, len * sizeof *out);
+        if (op == OP_DECORATE && len > 2 && w[1] < bound)
+            deco[w[1]] |= w[2] == DECORATION_RELAXED_PRECISION ? 1 : 2;
+        else if (op == OP_VARIABLE && len >= 4 && w[2] < bound)
+            /* Input, PushConstant, or Uniform, which nothing writes unless it is an old-style
+             * storage buffer. */
+            constant[w[2]] = w[3] == 1 || w[3] == 9 || (w[3] == 2 && !buffer_block);
+        else if (op == OP_FUNCTION)
+            in_fn = 1;
+        else if (op == OP_LABEL) {
+            n_seen = 0;
+            memset(bucket, 0, sizeof bucket);
+        }
+        if (in_fn) ids = pure_ids(op, len);
+        if (ids) {
+            uint32_t h = w[0] * 31 + w[1];
+            for (uint32_t k = 1; k < ids; k++) if (w[k] >= bound) goto fail;
+            if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && constant[w[3]]) constant[w[2]] = 1;
+            if ((op == OP_LOAD && !constant[w[3]]) || (deco[w[2]] & 2)) ids = 0;
+            for (uint32_t k = 3; k < len; k++) h = h * 31 + (k < ids ? same[w[k]] : w[k]);
+            uint32_t *b = &bucket[(h ^ h >> 13) % SEEN_BUCKETS], j = ids ? *b : 0;
+            for (; j; j = seen[j - 1].next) {
+                const uint32_t *v = &code[seen[j - 1].at];
+                uint32_t k = 3;
+                if (v[0] != w[0] || v[1] != w[1] || deco[v[2]] != deco[w[2]]) continue;
+                while (k < len && (k < ids ? same[v[k]] == same[w[k]] : v[k] == w[k])) k++;
+                if (k == len) break;
+            }
+            if (j) same[w[2]] = code[seen[j - 1].at + 2];
+            if (j && op != OP_ACCESS_CHAIN && op != OP_IN_BOUNDS_ACCESS_CHAIN) { /* a pointer needs no copy */
+                out[o] = 4u << 16 | OP_COPY_OBJECT;
+                out[o + 3] = same[w[2]];
+                len = 4;
+                n++;
+            } else if (ids && !j) {
+                seen[n_seen] = (struct seen_ins){ (size_t)(w - code), *b };
+                *b = ++n_seen;
+            }
+        }
+        o += len;
+    }
+    if (n) {
+        *words_io = o;
+        *count = n;
+        goto done;
+    }
+fail:
+    free(out);
+    out = NULL;
+done:
+    free(same); free(deco); free(constant); free(seen);
+    return out;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
                          const VkAllocationCallbacks *alloc, VkShaderModule *module) {
@@ -821,9 +939,12 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     int nsize = 0;
     uint32_t *dq = enabled("VIV_NO_SIZE_QUERY_FIX") ? direct_size_query(fin, fin_words, &nsize) : NULL;
     if (dq) fin = dq;
+    int nrepeat = 0;
+    uint32_t *mr = enabled("VIV_SPV_NO_MERGE_REPEATS") ? merge_repeats(fin, &fin_words, &nrepeat) : NULL;
+    if (mr) fin = mr;
     if (debug() && fin != info->pCode)
-        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d vsdecl=%d size=%d)\n",
-                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload, ndecl, nsize);
+        fprintf(stderr, "viv_spv_inline: rewrote module %zu -> %zu words (inline=%d simplify=%d strip=%d mix=%d chain=%d unload=%d vsdecl=%d size=%d repeats=%d)\n",
+                orig_words, fin_words, p.inline_needed, p.simplify_needed, p.strip_needed, nmix, p.chain_needed, nunload, ndecl, nsize, nrepeat);
     VkShaderModuleCreateInfo patched = *info;
     patched.codeSize = fin_words * 4;
     patched.pCode = fin;
@@ -836,6 +957,7 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
     free(un);
     free(vd);
     free(dq);
+    free(mr);
     return r;
 }
 
@@ -1625,6 +1747,15 @@ layer_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat f, VkForm
     fake_d24s8(f, &p->formatProperties);
 }
 
+/* Skia draws small paths into a 4x R8 mask image, and on this driver the mask comes out empty and
+ * pieces of it land in other images. It asks here which sample counts a format has and picks other
+ * path renderers when 4x is missing, so do not offer it for R8 color attachments. Images that are
+ * made at 4x without asking are left alone. Rastering then costs what it does under GLES. */
+static void hide_r8_msaa(VkFormat f, VkImageUsageFlags u, VkImageFormatProperties *p) {
+    if (f == VK_FORMAT_R8_UNORM && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && enabled("VIV_NO_R8_MSAA_FIX"))
+        p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat f, VkImageType t, VkImageTiling tl,
                                              VkImageUsageFlags u, VkImageCreateFlags fl, VkImageFormatProperties *p) {
@@ -1633,6 +1764,7 @@ layer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat f, Vk
     VkResult r = next(pd, f, t, tl, u, fl, p);
     if (r == VK_ERROR_FORMAT_NOT_SUPPORTED && fake_sampled_depth(f) && (u & VK_IMAGE_USAGE_SAMPLED_BIT))
         r = next(pd, f, t, tl, u & ~VK_IMAGE_USAGE_SAMPLED_BIT, fl, p);
+    if (r == VK_SUCCESS) hide_r8_msaa(f, u, p);
     return r;
 }
 
@@ -1647,6 +1779,7 @@ layer_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysi
                   next_instance_fn("vkGetPhysicalDeviceImageFormatProperties2",
                                    "vkGetPhysicalDeviceImageFormatProperties2KHR"))(pd, info, p);
     if (r != VK_SUCCESS) return r;
+    hide_r8_msaa(info->format, info->usage, &p->imageFormatProperties);
     const VkPhysicalDeviceExternalImageFormatInfo *in = info->pNext;
     while (in && in->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) in = in->pNext;
     VkExternalImageFormatProperties *out = p->pNext;
